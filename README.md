@@ -1,7 +1,60 @@
-# llama.cpp Launcher / llama.cpp 啟動器
+# easy_llamacpp · Windows 版 llama.cpp 啟動器
 
-這個資料夾現在是純 `llama.cpp` Windows 啟動器，重點是 `Start_LCPP.ps1` 與它的 `Start.cmd`、`stop.cmd`、`stop_llamacpp.cmd`、`install.cmd`、`install_latest.cmd` 包裝器。它們負責啟動主 `llama-server.exe`、在同一個服務上掛 `--mmproj` 視覺能力、切換模型、背景執行、清理舊進程，以及安裝或更新本機 `bin\` 下的 `llama.cpp`。
-This folder is now a pure `llama.cpp` Windows launcher. The main entry points are `Start_LCPP.ps1` plus the simpler `Start.cmd`, `stop.cmd`, `stop_llamacpp.cmd`, `install.cmd`, and `install_latest.cmd` wrappers. They manage the primary `llama-server.exe`, attach vision through `--mmproj` on the same service, switch models, run in the background, clean stale processes, and install or update the local `bin\` llama.cpp files.
+用鍵盤選擇本機 GGUF 模型、調整 GPU 與上下文設定，然後開啟 Web UI 或在背景提供 API。你可以為每個模型儲存設定，也能匯出成雙擊執行的 `.cmd`。
+
+Choose a local GGUF model, tune GPU and context settings, and launch the Web UI or run an API in the background. Save a profile for each model or export a one-click Windows launcher.
+
+[快速開始 / Quick start](#quick-start) · [介面導覽 / Screenshots](#screenshots) · [鍵盤操作 / Keyboard](#keyboard) · [常用指令 / Commands](#commands)
+
+![啟動器主選單，已選取快速啟動。Launcher main menu with Quick Start selected.](docs/images/launcher.png)
+
+<a name="quick-start"></a>
+
+## 快速開始 / Quick start
+
+1. **安裝 / Install**<br>
+   執行 [`install.cmd`](install.cmd)，預設安裝 Windows x64 CUDA 版。<br>
+   Run `install.cmd` to install the prebuilt Windows x64 CUDA package.
+
+2. **加入模型 / Add a model folder**<br>
+   準備好 `.gguf` 檔，執行 [`Start.cmd`](Start.cmd)。按 `5` 進入「維護」→「模型掃描路徑」，加入模型所在的資料夾。<br>
+   Run `Start.cmd`, press `5` for **Maintenance**, then choose **Model Scan Paths** and add the folder containing your GGUF files.
+
+3. **啟動 / Launch**<br>
+   回主選單按 `1`，選擇模型系列與版本，再選「開啟 Web UI」或「背景服務」。<br>
+   Press `1` in the main menu for **Quick Start**. Choose a model series and variant, then **Open Web UI** or **Background Service**.
+
+4. **停止 / Stop**<br>
+   在主選單按 `6`，或執行 [`stop_llamacpp.cmd`](stop_llamacpp.cmd) 停止 llama.cpp。<br>
+   Press `6` in the main menu or run `stop_llamacpp.cmd` to stop llama.cpp.
+
+<a name="screenshots"></a>
+
+## 介面導覽 / Screenshots
+
+以下畫面使用示範資料。模型大小、能力與服務狀態會依本機環境而異。<br>
+These previews use sample data. Model sizes, capabilities and service status depend on your setup.
+
+### 選擇模型版本 / Choose a model variant
+
+同一系列的量化版本會列在一起。按 `↑` `↓` 比較檔案大小，查看下方的路徑和能力標記。按 `/` 搜尋，按 `Enter` 或空白鍵確認。<br>
+Use the arrow keys to compare quantizations. The selected file’s path and capabilities appear below the list. Press `/` to search and `Enter` or Space to confirm.
+
+![同一模型的六個量化版本、檔案大小和能力標記。Six GGUF variants with file sizes and capability flags.](docs/images/models.png)
+
+### 調整 GPU 與上下文 / Tune GPU and context settings
+
+主選單按 `2` 進入「調校後啟動」。選好模型後，按 `F1` 調整上下文長度，按 `F2` 設定 GPU 層數與顯存分配。選取欄位即可查看用途與建議，按 `F8` 儲存或啟動。<br>
+Choose **Tune And Launch** with `2`. After selecting a model, use `F1` for context length and `F2` for GPU layers and VRAM allocation. Highlight a field for guidance, then press `F8` for save and launch options.
+
+![GPU 與資源設定頁，聚焦 GPU Layers 並顯示建議。GPU settings with inline help for GPU Layers.](docs/images/gpu.png)
+
+### 監看服務 / Monitor services
+
+安裝含 Tkinter 的 Python 後，雙擊 [`Monitor.vbs`](Monitor.vbs) 查看服務狀態。按 `F5` 立即更新，或拖曳卡片右上角的六點把手，把常用服務移到前面。<br>
+With Python and Tkinter installed, double-click `Monitor.vbs`. Press `F5` to refresh, or drag the six-dot handle on a card to put frequently used services first.
+
+![服務監看器的詳細模式，顯示六個服務的狀態與操作。Monitor in detailed view with status and controls for six services.](docs/images/monitor.png)
 
 ## 目錄結構 / Folder Layout
 
@@ -58,8 +111,8 @@ If `bin\` does not exist but a legacy `llama-server.exe` is still beside the scr
 
 ## 安裝官方 Windows 預編譯版 / Install Official Windows Prebuilt
 
-`install.cmd` 與 [`PS1/Install_LCPP_Prebuilt.ps1`](C:/Users/USER/llama%20win%20cuda%2013/PS1/Install_LCPP_Prebuilt.ps1) 會從官方 `ggml-org/llama.cpp` 最新 release 下載 Windows 預編譯版 ZIP，預設安裝 CUDA x64 版本，並把執行檔與 DLL 安裝到 `bin\`。  
-`install.cmd` and [`PS1/Install_LCPP_Prebuilt.ps1`](C:/Users/USER/llama%20win%20cuda%2013/PS1/Install_LCPP_Prebuilt.ps1) download the latest official `ggml-org/llama.cpp` Windows release ZIP assets, default to the CUDA x64 package, and install the executables and DLLs into `bin\`.
+`install.cmd` 與 [`PS1/Install_LCPP_Prebuilt.ps1`](PS1/Install_LCPP_Prebuilt.ps1) 會從官方 `ggml-org/llama.cpp` 最新 release 下載 Windows 預編譯版 ZIP，預設安裝 CUDA x64 版本，並把執行檔與 DLL 安裝到 `bin\`。<br>
+`install.cmd` and [`PS1/Install_LCPP_Prebuilt.ps1`](PS1/Install_LCPP_Prebuilt.ps1) download the latest official `ggml-org/llama.cpp` Windows release ZIP assets, default to the CUDA x64 package, and install the executables and DLLs into `bin\`.
 
 最簡單的安裝方式：  
 The simplest install command:
@@ -87,8 +140,8 @@ Common examples:
 
 ## 本機編譯最新版 / Build Latest Locally
 
-`install_latest.cmd` 與 [`PS1/Install_LCPP.ps1`](C:/Users/USER/llama%20win%20cuda%2013/PS1/Install_LCPP.ps1) 會從官方 `ggml-org/llama.cpp` 下載最新版原始碼壓縮包，用 CMake 在本機重新編譯，然後把新的執行檔與 DLL 安裝到 `bin\`。  
-`install_latest.cmd` and [`PS1/Install_LCPP.ps1`](C:/Users/USER/llama%20win%20cuda%2013/PS1/Install_LCPP.ps1) download the latest official `ggml-org/llama.cpp` source archive, rebuild it locally with CMake, and then install the fresh executables and DLLs into `bin\`.
+`install_latest.cmd` 與 [`PS1/Install_LCPP.ps1`](PS1/Install_LCPP.ps1) 會從官方 `ggml-org/llama.cpp` 下載最新版原始碼壓縮包，用 CMake 在本機重新編譯，然後把新的執行檔與 DLL 安裝到 `bin\`。<br>
+`install_latest.cmd` and [`PS1/Install_LCPP.ps1`](PS1/Install_LCPP.ps1) download the latest official `ggml-org/llama.cpp` source archive, rebuild it locally with CMake, and then install the fresh executables and DLLs into `bin\`.
 
 建議先準備好以下環境：  
 Recommended prerequisites:
@@ -286,8 +339,8 @@ Use `-OcrProvider rapid` to bypass Paddle deliberately, or `-StructureAssist off
 
 ## 服務監看 GUI / Service Monitor GUI
 
-目前 repo 內建一個單檔 GUI 監看工具：[Monitor.py](F:/Documents/GitHub/easy_llamacpp/Monitor.py)。  
-This repo now includes a single-file GUI monitor: [Monitor.py](F:/Documents/GitHub/easy_llamacpp/Monitor.py).
+目前 repo 內建一個單檔 GUI 監看工具：[Monitor.py](Monitor.py)。<br>
+This repo now includes a single-file GUI monitor: [Monitor.py](Monitor.py).
 
 它會集中顯示這些本機服務狀態：  
 It shows the live status of these local services in one place:
@@ -333,8 +386,10 @@ The GUI currently provides:
 - 拖曳卡片右上角的六點把手即可排序，放開後會將順序儲存到 `json/monitor-layout.json`。<br>
   Drag a card by its six-dot handle. The order is saved to `json/monitor-layout.json` on release.
 
-如果你想雙擊後直接靜默開啟 GUI、不出現黑色命令視窗，請用 [Monitor.vbs](F:/Documents/GitHub/easy_llamacpp/Monitor.vbs)。  
-If you want a double-click launcher that opens the GUI silently without a black console window, use [Monitor.vbs](F:/Documents/GitHub/easy_llamacpp/Monitor.vbs).
+如果你想雙擊後直接靜默開啟 GUI、不出現黑色命令視窗，請用 [Monitor.vbs](Monitor.vbs)。<br>
+If you want a double-click launcher that opens the GUI silently without a black console window, use [Monitor.vbs](Monitor.vbs).
+
+<a name="keyboard"></a>
 
 ## 啟動器選單 / Launcher menu
 
@@ -376,11 +431,11 @@ The first screen provides these main entry points:
 
 ## 模型索引檔 / Model Index File
 
-互動式選單會讀取 [`json/model-index.json`](C:/Users/USER/llama%20win%20cuda%2013/json/model-index.json)。  
-The interactive launcher reads [`json/model-index.json`](C:/Users/USER/llama%20win%20cuda%2013/json/model-index.json).
+互動式選單會讀取 `json/model-index.json`。<br>
+The interactive launcher reads `json/model-index.json`.
 
-現在 [`PS1/Start_LCPP.ps1`](C:/Users/USER/llama%20win%20cuda%2013/PS1/Start_LCPP.ps1) 每次進入互動式選單前，都會先依腳本裡的 `$ConfiguredModelScanPaths` 重掃一個或多個 `*.gguf` 資料夾並刷新 `json/model-index.json`。舊的 `$ConfiguredModelScanPath` 單一路徑設定仍可使用；如果兩者都留空，腳本會退回到既有索引推測出的模型資料夾。  
-[`PS1/Start_LCPP.ps1`](C:/Users/USER/llama%20win%20cuda%2013/PS1/Start_LCPP.ps1) now rescans one or more `*.gguf` folders and refreshes `json/model-index.json` before each interactive launch, using the `$ConfiguredModelScanPaths` array inside the script. The legacy single-folder `$ConfiguredModelScanPath` setting is still supported; if both are left blank, it falls back to the model folder inferred from the existing index.
+現在 [`PS1/Start_LCPP.ps1`](PS1/Start_LCPP.ps1) 每次進入互動式選單前，都會先依腳本裡的 `$ConfiguredModelScanPaths` 重掃一個或多個 `*.gguf` 資料夾並刷新 `json/model-index.json`。舊的 `$ConfiguredModelScanPath` 單一路徑設定仍可使用；如果兩者都留空，腳本會退回到既有索引推測出的模型資料夾。<br>
+[`PS1/Start_LCPP.ps1`](PS1/Start_LCPP.ps1) now rescans one or more `*.gguf` folders and refreshes `json/model-index.json` before each interactive launch, using the `$ConfiguredModelScanPaths` array inside the script. The legacy single-folder `$ConfiguredModelScanPath` setting is still supported; if both are left blank, it falls back to the model folder inferred from the existing index.
 
 也可以從第一層選單的 `Maintenance` -> `Model Scan Paths` 直接修改這些路徑，不必手動編輯 PS1。  
 You can also edit these paths directly from `Maintenance` -> `Model Scan Paths` on the first menu, without editing the PS1 by hand.
@@ -517,8 +572,8 @@ Purpose: Enables a more aggressive auto-fit profile that prioritizes pushing VRA
 
 ### `-AutoTune`
 
-用途：啟用 per-model 的學習模式。當 `-GpuLayers auto` 這次啟動成功、模型完整放進 GPU、而且整體 GPU 使用率接近 95% 時，腳本會把 `GPU Layers`、`--fit-target`、`--cache-ram` 等結果存到 [`json/model-tuning.json`](C:/Users/USER/llama%20win%20cuda%2013/json/model-tuning.json)。之後同一個模型、同一組顯卡配置、同一組 llama 參數再啟動時，會優先重用那組已學到的設定；server slot 仍固定為 `--parallel 1`。  
-Purpose: Enables per-model learning. When a `-GpuLayers auto` launch succeeds, fully fits on GPU, and lands near 95% aggregate GPU usage, the script stores the learned `GPU Layers`, `--fit-target`, and `--cache-ram` values in [`json/model-tuning.json`](C:/Users/USER/llama%20win%20cuda%2013/json/model-tuning.json). Later launches of the same model with the same GPU layout and llama arguments reuse that learned profile first; server slots remain fixed at `--parallel 1`.
+用途：啟用 per-model 的學習模式。當 `-GpuLayers auto` 這次啟動成功、模型完整放進 GPU、而且整體 GPU 使用率接近 95% 時，腳本會把 `GPU Layers`、`--fit-target`、`--cache-ram` 等結果存到 `json/model-tuning.json`。之後同一個模型、同一組顯卡配置、同一組 llama 參數再啟動時，會優先重用那組已學到的設定；server slot 仍固定為 `--parallel 1`。<br>
+Purpose: Enables per-model learning. When a `-GpuLayers auto` launch succeeds, fully fits on GPU, and lands near 95% aggregate GPU usage, the script stores the learned `GPU Layers`, `--fit-target`, and `--cache-ram` values in `json/model-tuning.json`. Later launches of the same model with the same GPU layout and llama arguments reuse that learned profile first; server slots remain fixed at `--parallel 1`.
 
 範例 / Example:
 
@@ -628,6 +683,8 @@ These parameters do not require a value. Including them enables the option.
 
 `-NoPause`：前景模式結束時不要顯示 `Press Enter to exit...`。  
 `-NoPause`: Prevents the foreground script from waiting with `Press Enter to exit...`.
+
+<a name="commands"></a>
 
 ## 常用指令 / Common Commands
 
@@ -776,16 +833,16 @@ The safest method is to replace the `bin\` contents as a matching set.
 3. 保留目前整個資料夾當備份，不要立刻刪除。  
    Keep the current folder as a backup and do not delete it immediately.
 
-4. 只替換 [`bin`](C:/Users/USER/llama%20win%20cuda%2013/bin) 裡面的二進位檔與 DLL。  
-   Replace only the binaries and DLLs inside [`bin`](C:/Users/USER/llama%20win%20cuda%2013/bin).
+4. 只替換 `bin` 裡面的二進位檔與 DLL。<br>
+   Replace only the binaries and DLLs inside `bin`.
 
 5. 不要覆蓋這些你自己的檔案。  
    Do not overwrite these files that belong to your custom setup.
 
-- [Start_LCPP.ps1](C:/Users/USER/llama%20win%20cuda%2013/PS1/Start_LCPP.ps1)
-- [Install_LCPP_Autostart.ps1](C:/Users/USER/llama%20win%20cuda%2013/Install_LCPP_Autostart.ps1)
-- [Remove_LCPP_Autostart.ps1](C:/Users/USER/llama%20win%20cuda%2013/Remove_LCPP_Autostart.ps1)
-- [README.md](C:/Users/USER/llama%20win%20cuda%2013/README.md)
+- [Start_LCPP.ps1](PS1/Start_LCPP.ps1)
+- [Install_LCPP_Autostart.ps1](PS1/Install_LCPP_Autostart.ps1)
+- [Remove_LCPP_Autostart.ps1](PS1/Remove_LCPP_Autostart.ps1)
+- [README.md](README.md)
 
 6. 更新完成後重新啟動並驗證。  
    After the update, start the server again and verify it.
@@ -832,8 +889,8 @@ After updating, check at least these items:
 先查看這兩個 log：  
 Check these two logs first:
 
-- [logs/llama-server.stdout.log](C:/Users/USER/llama%20win%20cuda%2013/logs/llama-server.stdout.log)
-- [logs/llama-server.stderr.log](C:/Users/USER/llama%20win%20cuda%2013/logs/llama-server.stderr.log)
+- `logs/llama-server.stdout.log`
+- `logs/llama-server.stderr.log`
 
 也可以直接查看新版 `llama-server.exe` 的參數說明：  
 You can also inspect the new `llama-server.exe` options directly:
@@ -842,8 +899,8 @@ You can also inspect the new `llama-server.exe` options directly:
 .\bin\llama-server.exe --help
 ```
 
-有些新版 `llama.cpp` 可能會調整參數名稱、預設值或啟動行為。如果更新後出現錯誤，可能需要同步調整 [PS1/Start_LCPP.ps1](C:/Users/USER/llama%20win%20cuda%2013/PS1/Start_LCPP.ps1)。  
-Some new `llama.cpp` releases may change parameter names, defaults, or startup behavior. If the update breaks startup, [PS1/Start_LCPP.ps1](C:/Users/USER/llama%20win%20cuda%2013/PS1/Start_LCPP.ps1) may need a matching adjustment.
+有些新版 `llama.cpp` 可能會調整參數名稱、預設值或啟動行為。如果更新後出現錯誤，可能需要同步調整 [PS1/Start_LCPP.ps1](PS1/Start_LCPP.ps1)。<br>
+Some new `llama.cpp` releases may change parameter names, defaults, or startup behavior. If the update breaks startup, [PS1/Start_LCPP.ps1](PS1/Start_LCPP.ps1) may need a matching adjustment.
 
 ### 回滾方式 / Rollback Method
 
@@ -1116,8 +1173,8 @@ For your current machine and model path, you can use:
 
 ### 4A. `llama-server.exe` 常用參數中文版對照表 / Chinese Reference Table For Common `llama-server.exe` Options
 
-如果你是透過 [Start_LCPP.ps1](C:/Users/USER/llama%20win%20cuda%2013/PS1/Start_LCPP.ps1) 啟動，請先記住這件事：  
-If you launch through [Start_LCPP.ps1](C:/Users/USER/llama%20win%20cuda%2013/PS1/Start_LCPP.ps1), remember this first:
+如果你是透過 [Start_LCPP.ps1](PS1/Start_LCPP.ps1) 啟動，請先記住這件事：<br>
+If you launch through [Start_LCPP.ps1](PS1/Start_LCPP.ps1), remember this first:
 
 - `--model`
 - `--port`
@@ -1584,8 +1641,8 @@ Because this machine uses an RTX 5070 Ti with 16 GB VRAM, start with these recom
 - CPU threads 不確定時，先讓目前腳本自動處理。  
   If you are unsure about CPU threads, let the current launcher script choose them automatically first.
 
-- 平常要穩定開 API，優先使用 [Start_LCPP.ps1](C:/Users/USER/llama%20win%20cuda%2013/PS1/Start_LCPP.ps1)。  
-  For stable day-to-day API serving, prefer [Start_LCPP.ps1](C:/Users/USER/llama%20win%20cuda%2013/PS1/Start_LCPP.ps1).
+- 平常要穩定開 API，優先使用 [Start_LCPP.ps1](PS1/Start_LCPP.ps1)。<br>
+  For stable day-to-day API serving, prefer [Start_LCPP.ps1](PS1/Start_LCPP.ps1).
 
 ### 9. 最常用速查 / Most Useful Quick Commands
 
