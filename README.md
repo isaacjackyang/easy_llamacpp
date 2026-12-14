@@ -156,10 +156,10 @@ Second-batch fields cover draft minimum tokens, physical batches, sampling and b
 - 常用取樣新增 Seed、Repeat Penalty、Frequency Penalty 與 Repeat Last N。Seed 可填 `-1`（隨機）或 uint32；`4294967295` 也是隨機種子的特殊值。固定種子仍受模型、後端、硬體與其他設定影響。Repeat Penalty 必須為大於零的有限數值（`1` 停用），Frequency Penalty 接受有限數值（`0` 停用），Repeat Last N 為非負整數（`0` 停用）。小數使用小數點，不隨 Windows 地區設定改變。
 - 推理輸出新增 Reasoning Format（`auto`、`none`、`deepseek`、`deepseek-legacy`）與 Reasoning Budget Message（單行文字）。Format 控制回傳解析格式，不控制模型是否思考；`none` 將思考留在原始 content，`deepseek` 分離至 reasoning_content，legacy 也保留 content 的 think 標籤。Budget Message 在思考預算耗盡時插入。
 - 長對話新增 Cache Prompt、Cache Reuse 與 Context Shift。Cache Reuse 為嘗試 KV 位移重用的最小片段長度，`0` 停用，且需要提示詞快取。Context Shift 需要模型支援，啟用後可能捨棄較早內容；留空沿用 server 預設。
-- 分類選單使用 **F1 基本、F2 GPU 與資源、F3 草稿、F4 KV 與長對話、F5 取樣、F6 推理、F7 服務、F8 儲存與啟動**。分類內依主控台大小分頁；Tab／PgUp／PgDn 依序翻頁，方向鍵移動，Enter／Space 編輯，Esc 返回。
+- 分類選單使用 **F1 基本、F2 GPU 與資源、F3 草稿、F4 KV 與長對話、F5 取樣、F6 推理、F7 服務、F8 儲存與啟動**。調校頁會依視窗大小分頁。左右鍵優先移到同一列的相鄰欄位。左側沒有欄位時，左鍵等同 Backspace 返回。右側沒有欄位時，右鍵等同 Enter 確認。上下鍵逐列移動，到頁面邊界會自動翻頁並銜接相鄰分類。按 Enter 或空白鍵編輯或執行，Backspace 或 Esc 可直接返回。Tab、PgUp 和 PgDn 仍可直接翻頁。
 - 新欄位支援儲存、匯出、同名 Extra Args 覆蓋及版本相容性檢查。一鍵啟動檔會編碼傳遞 llama.cpp 參數，保留提示文字中的中文、空白、引號及 shell 特殊字元；仍可在啟動檔後面追加參數。一般命令匯出仍顯示可讀的完整命令。
 
-Third-batch fields add common sampling controls, reasoning response format and budget-exhaustion text, prompt caching, cache reuse and context shift. F1–F8 jumps directly to categories; paging adapts to terminal size. Saved profiles and exports retain all values. Generated CMD launchers preserve quoted text through an encoded argument payload and keep forwarding runtime arguments.
+Third-batch fields add common sampling controls, reasoning response format and budget-exhaustion text, prompt caching, cache reuse and context shift. Left and Right move between adjacent fields on the same row. At the left edge, Left acts as Backspace. At the right edge, Right acts as Enter. Up and Down move by row. Backspace and Esc go back from either column. Navigation continues across pages and categories. F1–F8 jump directly to categories. Saved profiles and exports retain all values. Generated CMD launchers preserve quoted text through an encoded argument payload and keep forwarding runtime arguments.
 
 完整回歸測試：`powershell -NoProfile -File tools\Test-ThirdBatchLauncherOptions.ps1`。它包含前面所有測試，並驗證新欄位、數值邊界、中文與特殊字元、實際執行匯出的 CMD（參數擷取程式）、分類分頁及模擬鍵盤操作；不載入模型。
 
@@ -324,20 +324,27 @@ python .\Monitor.py --snapshot
 這個 GUI 目前提供：
 The GUI currently provides:
 
-- 中英雙行標題與內容  
-  Bilingual Chinese/English titles and details
-- `精簡 / Compact` 與 `詳細 / Detailed` 顯示模式  
-  `Compact` and `Detailed` display modes
-- 每個服務各自的 `Start / Stop` 按鈕  
-  Per-service `Start / Stop` buttons
-- 用卡片右上角的 `拖拉 / Drag` 標籤重排區塊順序，並把順序保存到下次開啟  
-  Reorder cards by dragging the `拖拉 / Drag` label in the top-right corner, with the layout persisted across launches
-
-`Compact` 模式下，卡片只保留服務名稱、按鈕與 `OK / WARN / DOWN` 狀態。  
-In `Compact` mode, each card only keeps the service name, buttons, and the `OK / WARN / DOWN` badge.
+- 頂端顯示正常、警告及停止的服務數。可切換中文、英文或雙語，卡片會依視窗寬度自動排成一到三欄。<br>
+  The header shows OK, warning and stopped counts. Choose Chinese, English or both. Cards adapt to one, two or three columns.
+- 按 `F5` 立即更新。下方可設定自動更新間隔與視窗置頂。窄視窗可從「工具」開啟儀表板和記錄。<br>
+  Press `F5` to refresh. Set the interval or pin the window in the footer. In narrow windows, find the dashboard and logs under Tools.
+- 「精簡」保留服務狀態、啟動、停止及複製命令。「詳細」另顯示服務摘要、檢查結果及更新時間。<br>
+  Compact view keeps status, Start, Stop and Copy command. Detailed view adds the summary, probe results and update time.
+- 拖曳卡片右上角的六點把手即可排序，放開後會將順序儲存到 `json/monitor-layout.json`。<br>
+  Drag a card by its six-dot handle. The order is saved to `json/monitor-layout.json` on release.
 
 如果你想雙擊後直接靜默開啟 GUI、不出現黑色命令視窗，請用 [Monitor.vbs](F:/Documents/GitHub/easy_llamacpp/Monitor.vbs)。  
 If you want a double-click launcher that opens the GUI silently without a black console window, use [Monitor.vbs](F:/Documents/GitHub/easy_llamacpp/Monitor.vbs).
+
+## 啟動器選單 / Launcher menu
+
+執行 `Start.cmd`，用方向鍵移動並查看選項說明，按 `Enter` 或空白鍵確認，按 `Backspace` 或 `Esc` 直接返回。上下移動會自動換頁。`←` 翻到上一頁，已在第一頁時等同 `Backspace`。`→` 翻到下一頁，已在最後一頁時等同 `Enter`。也可使用 `PgUp`、`PgDn` 翻頁。清單跨頁連續編號，搜尋後依結果重新編號。最多 9 項時可按數字直接選取。超過 9 項時輸入編號，再按 `→`、`Enter` 或空白鍵確認。輸入編號時，`←` 和 `Backspace` 都會刪除最後一位，`Esc` 可取消輸入。模型系列顯示可用版本數，版本列表列出檔案大小及狀態，選取後可在下方查看路徑和能力。
+
+Run `Start.cmd`. Use the arrow keys to preview an option, `Enter` or Space to select, and Backspace or Esc to go back. Up and Down cross pages automatically. Left goes to the previous page or acts as Backspace on the first page. Right advances to the next page if available. On a single or final page it acts as Enter. Numbers continue across pages within the current results. Lists of up to nine items support single-key selection. For longer lists, type the number and confirm with Right, Enter or Space. Left and Backspace erase the last digit. Esc cancels number entry. The model picker shows availability by series, size and status by variant, and the highlighted file’s path and capabilities.
+
+選定模型後，啟動器會一次讀取 GGUF 標頭中的層數、訓練上下文長度與內建 MTP 資訊，並在本次執行期間重用結果。若模型有多個分片，請選擇第一個分片（例如 `-00001-of-00004.gguf`），其他分片可能缺少這些資訊。
+
+After selection, the launcher reads layer count, training context and embedded MTP information from the GGUF header in one pass and caches the result for the session. For split models, select the first shard (for example, `-00001-of-00004.gguf`). Other shards may omit these fields.
 
 第一層選單提供這幾個入口：  
 The first screen provides these main entry points:
