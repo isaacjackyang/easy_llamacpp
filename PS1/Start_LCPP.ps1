@@ -356,9 +356,8 @@ $RawThreads = $Threads
 $RawThreadsBatch = $ThreadsBatch
 $script:ModelFileSizeBytesCache = @{}
 $script:ModelFileSizeLabelCache = @{}
-$script:ModelRepeatingLayerCountCache = @{}
-$script:ModelTrainingContextCache = @{}
-$script:EmbeddedMtpHeadCache = @{}
+$script:GgufMetadataCache = @{}
+$script:GgufReaderUnavailable = $false
 $script:MmprojPathCache = @{}
 $script:LaunchModelEntry = $null
 $script:LaunchMmprojPath = $null
@@ -2189,291 +2188,158 @@ function Refresh-ModelIndexFromDefaultScanPath {
     return $true
 }
 
-function Read-GgufString {
-    param(
-        [System.IO.BinaryReader]$Reader
-    )
+function Get-GgufMetadata {
+    param([string]$Path, [switch]$ArchitectureOnly)
 
-    $Length = $Reader.ReadUInt64()
-    if ($Length -eq 0) {
-        return ""
+    $ResolvedPath = Resolve-ModelPath -Path $Path
+    if ([string]::IsNullOrWhiteSpace($ResolvedPath)) { return $null }
+    if ($script:GgufMetadataCache.ContainsKey($ResolvedPath)) {
+        return $script:GgufMetadataCache[$ResolvedPath]
     }
+    if (-not [IO.File]::Exists($ResolvedPath)) { return $null }
 
-    $Bytes = $Reader.ReadBytes([int]$Length)
-    return [System.Text.Encoding]::UTF8.GetString($Bytes)
-}
+    # Compile once. Calling a PowerShell function for every tokenizer string
+    # blocks the menu for seconds when nextn_predict_layers is absent or late.
+    if ($script:GgufReaderUnavailable) { return $null }
+    if (-not ('EasyLlama.GgufMetadata' -as [type])) {
+        try {
+            Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.IO;
+using System.Text;
 
-function Read-GgufScalarValue {
-    param(
-        [System.IO.BinaryReader]$Reader,
-        [uint32]$Type
-    )
+namespace EasyLlama {
+    public sealed class GgufMetadata {
+        public string Architecture;
+        public int? Layers;
+        public int? Context;
+        public bool EmbeddedMtp;
 
-    switch ($Type) {
-        0 { return $Reader.ReadByte() }
-        1 { return $Reader.ReadSByte() }
-        2 { return $Reader.ReadUInt16() }
-        3 { return $Reader.ReadInt16() }
-        4 { return $Reader.ReadUInt32() }
-        5 { return $Reader.ReadInt32() }
-        6 { return $Reader.ReadSingle() }
-        7 { return $Reader.ReadBoolean() }
-        8 { return Read-GgufString -Reader $Reader }
-        10 { return $Reader.ReadUInt64() }
-        11 { return $Reader.ReadInt64() }
-        12 { return $Reader.ReadDouble() }
-        default { throw "Unsupported GGUF metadata type: $Type" }
-    }
-}
+        // Bound work on damaged headers. Never allocate from a token count.
+        const ulong MaxBytes = 256UL * 1024 * 1024;
+        static readonly int[] Widths = { 1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8 };
 
-function Skip-GgufValue {
-    param(
-        [System.IO.BinaryReader]$Reader,
-        [uint32]$Type
-    )
-
-    switch ($Type) {
-        0 { $Reader.BaseStream.Seek(1, [System.IO.SeekOrigin]::Current) | Out-Null }
-        1 { $Reader.BaseStream.Seek(1, [System.IO.SeekOrigin]::Current) | Out-Null }
-        2 { $Reader.BaseStream.Seek(2, [System.IO.SeekOrigin]::Current) | Out-Null }
-        3 { $Reader.BaseStream.Seek(2, [System.IO.SeekOrigin]::Current) | Out-Null }
-        4 { $Reader.BaseStream.Seek(4, [System.IO.SeekOrigin]::Current) | Out-Null }
-        5 { $Reader.BaseStream.Seek(4, [System.IO.SeekOrigin]::Current) | Out-Null }
-        6 { $Reader.BaseStream.Seek(4, [System.IO.SeekOrigin]::Current) | Out-Null }
-        7 { $Reader.BaseStream.Seek(1, [System.IO.SeekOrigin]::Current) | Out-Null }
-        8 { $null = Read-GgufString -Reader $Reader }
-        9 {
-            $ElementType = $Reader.ReadUInt32()
-            $Length = $Reader.ReadUInt64()
-            for ($Index = 0; $Index -lt [int]$Length; $Index++) {
-                Skip-GgufValue -Reader $Reader -Type $ElementType
-            }
+        static string ReadName(BinaryReader reader) {
+            ulong length = reader.ReadUInt64();
+            if (length > 4096) throw new InvalidDataException();
+            byte[] bytes = reader.ReadBytes((int)length);
+            if (bytes.Length != (int)length) throw new EndOfStreamException();
+            return Encoding.UTF8.GetString(bytes);
         }
-        10 { $Reader.BaseStream.Seek(8, [System.IO.SeekOrigin]::Current) | Out-Null }
-        11 { $Reader.BaseStream.Seek(8, [System.IO.SeekOrigin]::Current) | Out-Null }
-        12 { $Reader.BaseStream.Seek(8, [System.IO.SeekOrigin]::Current) | Out-Null }
-        default { throw "Unsupported GGUF metadata type: $Type" }
-    }
-}
 
-function Find-BytePatternIndex {
-    param(
-        [byte[]]$Bytes,
-        [byte[]]$Pattern
-    )
-
-    if (-not $Bytes -or -not $Pattern -or $Pattern.Length -eq 0 -or $Bytes.Length -lt $Pattern.Length) {
-        return -1
-    }
-
-    $LastStart = $Bytes.Length - $Pattern.Length
-    for ($Index = 0; $Index -le $LastStart; $Index++) {
-        $Matched = $true
-        for ($PatternIndex = 0; $PatternIndex -lt $Pattern.Length; $PatternIndex++) {
-            if ($Bytes[$Index + $PatternIndex] -ne $Pattern[$PatternIndex]) {
-                $Matched = $false
-                break
+        static void SkipBytes(BinaryReader reader, ulong length, byte[] buffer) {
+            if (length > MaxBytes || (ulong)reader.BaseStream.Position + length > MaxBytes)
+                throw new InvalidDataException();
+            if (length == 0) return;
+            if (length > (ulong)buffer.Length) {
+                if (reader.BaseStream.Seek((long)length, SeekOrigin.Current) > reader.BaseStream.Length)
+                    throw new EndOfStreamException();
+            } else if (reader.Read(buffer, 0, (int)length) != (int)length) {
+                throw new EndOfStreamException();
             }
         }
 
-        if ($Matched) {
-            return $Index
+        static void Skip(BinaryReader reader, uint type, ulong count, byte[] buffer, int depth) {
+            if (depth > 8 || type >= Widths.Length || count > MaxBytes)
+                throw new InvalidDataException();
+            if ((type == 8 && count > MaxBytes / 8) || (type == 9 && count > MaxBytes / 12))
+                throw new InvalidDataException();
+            if (type == 8) {
+                // Consume short strings from the stream buffer without decoding
+                // them or seeking the disk once for every token / merge.
+                for (ulong i = 0; i < count; i++)
+                    SkipBytes(reader, reader.ReadUInt64(), buffer);
+            } else if (type == 9) {
+                for (ulong i = 0; i < count; i++) {
+                    if ((ulong)reader.BaseStream.Position >= MaxBytes) throw new InvalidDataException();
+                    uint element = reader.ReadUInt32();
+                    Skip(reader, element, reader.ReadUInt64(), buffer, depth + 1);
+                }
+            } else {
+                SkipBytes(reader, count * (ulong)Widths[type], buffer);
+            }
+        }
+
+        static double Number(BinaryReader reader, uint type) {
+            switch (type) {
+                case 0: return reader.ReadByte();
+                case 1: return reader.ReadSByte();
+                case 2: return reader.ReadUInt16();
+                case 3: return reader.ReadInt16();
+                case 4: return reader.ReadUInt32();
+                case 5: return reader.ReadInt32();
+                case 6: return reader.ReadSingle();
+                case 7: return reader.ReadBoolean() ? 1 : 0;
+                case 10: return reader.ReadUInt64();
+                case 11: return reader.ReadInt64();
+                case 12: return reader.ReadDouble();
+                default: throw new InvalidDataException();
+            }
+        }
+
+        public static GgufMetadata Read(string path, bool architectureOnly) {
+            var result = new GgufMetadata();
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536))
+            using (var reader = new BinaryReader(stream)) {
+                if (reader.ReadUInt32() != 0x46554747) return result;
+                uint version = reader.ReadUInt32();
+                if (version != 2 && version != 3) return result;
+                reader.ReadUInt64(); // tensor count
+                ulong pairs = reader.ReadUInt64();
+                if (pairs > 1000000) return result;
+                var buffer = new byte[4096];
+                for (ulong i = 0; i < pairs; i++) {
+                    if ((ulong)stream.Position >= MaxBytes) throw new InvalidDataException();
+                    string key = ReadName(reader).ToLowerInvariant();
+                    uint type = reader.ReadUInt32();
+                    if (key == "general.architecture" && type == 8) {
+                        result.Architecture = ReadName(reader);
+                        if (architectureOnly) break;
+                        continue;
+                    }
+                    string field = key.Substring(key.LastIndexOf('.') + 1);
+                    if (type != 8 && type != 9 && !architectureOnly) {
+                        double value = Number(reader, type);
+                        if (value > 0 && value <= int.MaxValue) {
+                            if (field == "block_count" || field == "layer_count")
+                                result.Layers = result.Layers ?? (int)value;
+                            if ((field == "context_length" || field == "n_ctx_train") && value >= 1024)
+                                result.Context = result.Context ?? (int)value;
+                            if (field == "nextn_predict_layers") result.EmbeddedMtp = true;
+                        }
+                    } else {
+                        Skip(reader, type, 1, buffer, 0);
+                    }
+                }
+            }
+            return result;
         }
     }
-
-    return -1
 }
-
-function Read-GgufNumericValueAtPosition {
-    param(
-        [System.IO.BinaryReader]$Reader,
-        [int64]$Position
-    )
-
-    if ($Position -lt 0 -or $Position -ge $Reader.BaseStream.Length) {
-        return $null
+'@
+        }
+        catch {
+            $script:GgufReaderUnavailable = $true
+            Write-Warning "無法初始化 GGUF 讀取器，將略過模型標頭偵測。$_"
+            return $null
+        }
     }
-
-    $Reader.BaseStream.Seek($Position, [System.IO.SeekOrigin]::Begin) | Out-Null
-    $Type = $Reader.ReadUInt32()
-    switch ($Type) {
-        0 { return [int64]$Reader.ReadByte() }
-        1 { return [int64]$Reader.ReadSByte() }
-        2 { return [int64]$Reader.ReadUInt16() }
-        3 { return [int64]$Reader.ReadInt16() }
-        4 { return [int64]$Reader.ReadUInt32() }
-        5 { return [int64]$Reader.ReadInt32() }
-        10 { return [int64]$Reader.ReadUInt64() }
-        11 { return [int64]$Reader.ReadInt64() }
-        default { return $null }
-    }
-}
-
-function Find-GgufLayerCountByKeyScan {
-    param(
-        [string]$Path
-    )
-
-    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) {
-        return $null
-    }
-
-    $Patterns = @(
-        [System.Text.Encoding]::UTF8.GetBytes("block_count"),
-        [System.Text.Encoding]::UTF8.GetBytes("layer_count")
-    )
-    $ChunkSize = 4MB
-    $MaxBytesToScan = 256MB
-    $OverlapSize = 256
-    $ScannedBytes = [int64]0
 
     try {
-        $Stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-        try {
-            $Reader = New-Object System.IO.BinaryReader($Stream)
-            $Magic = [System.Text.Encoding]::ASCII.GetString($Reader.ReadBytes(4))
-            if ($Magic -ne "GGUF") {
-                return $null
-            }
-
-            $Reader.BaseStream.Seek(0, [System.IO.SeekOrigin]::Begin) | Out-Null
-            $PreviousBytes = [byte[]]@()
-            while ($ScannedBytes -lt $MaxBytesToScan -and $Reader.BaseStream.Position -lt $Reader.BaseStream.Length) {
-                $BytesToRead = [Math]::Min($ChunkSize, $MaxBytesToScan - $ScannedBytes)
-                $Chunk = $Reader.ReadBytes([int]$BytesToRead)
-                if ($Chunk.Length -eq 0) {
-                    break
-                }
-
-                $SearchBytes = New-Object byte[] ($PreviousBytes.Length + $Chunk.Length)
-                if ($PreviousBytes.Length -gt 0) {
-                    [Array]::Copy($PreviousBytes, 0, $SearchBytes, 0, $PreviousBytes.Length)
-                }
-                [Array]::Copy($Chunk, 0, $SearchBytes, $PreviousBytes.Length, $Chunk.Length)
-                $SearchBaseOffset = $ScannedBytes - $PreviousBytes.Length
-
-                foreach ($Pattern in $Patterns) {
-                    $PatternIndex = Find-BytePatternIndex -Bytes $SearchBytes -Pattern $Pattern
-                    if ($PatternIndex -lt 0) {
-                        continue
-                    }
-
-                    $PatternOffset = $SearchBaseOffset + $PatternIndex
-                    for ($PrefixLength = 0; $PrefixLength -le 64; $PrefixLength++) {
-                        $KeyStart = $PatternOffset - $PrefixLength
-                        if ($KeyStart -lt 8) {
-                            continue
-                        }
-
-                        $LengthBytes = New-Object byte[] 8
-                        $Reader.BaseStream.Seek(($KeyStart - 8), [System.IO.SeekOrigin]::Begin) | Out-Null
-                        if ($Reader.Read($LengthBytes, 0, 8) -ne 8) {
-                            continue
-                        }
-
-                        $KeyLength = [BitConverter]::ToUInt64($LengthBytes, 0)
-                        if ($KeyLength -lt [uint64]$Pattern.Length -or $KeyLength -gt 128) {
-                            continue
-                        }
-                        if ($KeyStart + [int64]$KeyLength -ne $PatternOffset + $Pattern.Length) {
-                            continue
-                        }
-
-                        $Value = Read-GgufNumericValueAtPosition -Reader $Reader -Position ($KeyStart + [int64]$KeyLength)
-                        if ($null -ne $Value -and [int64]$Value -gt 0 -and [int64]$Value -lt 100000) {
-                            return [int]$Value
-                        }
-                    }
-                }
-
-                $ScannedBytes += $Chunk.Length
-                $KeepCount = [Math]::Min($OverlapSize, $SearchBytes.Length)
-                $PreviousBytes = New-Object byte[] $KeepCount
-                [Array]::Copy($SearchBytes, $SearchBytes.Length - $KeepCount, $PreviousBytes, 0, $KeepCount)
-            }
-        }
-        finally {
-            if ($Reader) {
-                $Reader.Close()
-            }
-            $Stream.Close()
-        }
+        $Metadata = [EasyLlama.GgufMetadata]::Read($ResolvedPath, $ArchitectureOnly.IsPresent)
     }
     catch {
-        return $null
+        # A partial download or unreadable header should not stop selection.
+        Write-Verbose "Cannot read GGUF metadata for $ResolvedPath. $_"
+        $Metadata = $null
     }
-
-    return $null
+    if (-not $ArchitectureOnly) { $script:GgufMetadataCache[$ResolvedPath] = $Metadata }
+    return $Metadata
 }
 
 function Get-ModelRepeatingLayerCount {
-    param(
-        [string]$Path
-    )
-
-    $ResolvedPath = Resolve-ModelPath -Path $Path
-    if ([string]::IsNullOrWhiteSpace($ResolvedPath) -or -not (Test-Path -LiteralPath $ResolvedPath)) {
-        return $null
-    }
-
-    if ($script:ModelRepeatingLayerCountCache.ContainsKey($ResolvedPath)) {
-        return $script:ModelRepeatingLayerCountCache[$ResolvedPath]
-    }
-
-    $LayerCount = $null
-
-    try {
-        $LayerCount = Find-GgufLayerCountByKeyScan -Path $ResolvedPath
-        if ($null -ne $LayerCount) {
-            $script:ModelRepeatingLayerCountCache[$ResolvedPath] = $LayerCount
-            return $LayerCount
-        }
-
-        $Stream = [System.IO.File]::Open($ResolvedPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-        try {
-            $Reader = New-Object System.IO.BinaryReader($Stream)
-            $Magic = [System.Text.Encoding]::ASCII.GetString($Reader.ReadBytes(4))
-            if ($Magic -ne "GGUF") {
-                throw "Unsupported model format."
-            }
-
-            $Version = $Reader.ReadUInt32()
-            if ($Version -lt 2 -or $Version -gt 3) {
-                throw "Unsupported GGUF version: $Version"
-            }
-
-            $null = $Reader.ReadUInt64()
-            $MetadataCount = $Reader.ReadUInt64()
-
-            for ($Index = 0; $Index -lt [int]$MetadataCount; $Index++) {
-                $Key = Read-GgufString -Reader $Reader
-                $Type = $Reader.ReadUInt32()
-
-                if ($Key -match '(^|\.)(block_count|layer_count)$') {
-                    $Value = Read-GgufScalarValue -Reader $Reader -Type $Type
-                    if ($Value -is [ValueType] -and [int64]$Value -gt 0) {
-                        $LayerCount = [int]$Value
-                        break
-                    }
-                }
-                else {
-                    Skip-GgufValue -Reader $Reader -Type $Type
-                }
-            }
-        }
-        finally {
-            if ($Reader) {
-                $Reader.Close()
-            }
-            $Stream.Close()
-        }
-    }
-    catch {
-        $LayerCount = $null
-    }
-
-    $script:ModelRepeatingLayerCountCache[$ResolvedPath] = $LayerCount
-    return $LayerCount
+    param([string]$Path)
+    return (Get-GgufMetadata -Path $Path).Layers
 }
 
 function Convert-GpuLayersToRepeatingLayers {
@@ -3440,153 +3306,16 @@ function ConvertTo-ModelCapabilities {
     return $Capabilities
 }
 
-function Read-GgufString {
-    param(
-        [Parameter(Mandatory = $true)]
-        [System.IO.BinaryReader]$Reader
-    )
-
-    $Length = $Reader.ReadUInt64()
-    if ($Length -eq 0) {
-        return ""
-    }
-
-    if ($Length -gt [uint64][int]::MaxValue) {
-        throw "GGUF string metadata is unexpectedly large."
-    }
-
-    $ByteCount = [int]$Length
-    $Bytes = $Reader.ReadBytes($ByteCount)
-    if ($Bytes.Length -ne $ByteCount) {
-        throw "Unexpected end of GGUF metadata."
-    }
-
-    return [System.Text.Encoding]::UTF8.GetString($Bytes)
-}
-
-function Skip-GgufValue {
-    param(
-        [Parameter(Mandatory = $true)]
-        [System.IO.BinaryReader]$Reader,
-
-        [Parameter(Mandatory = $true)]
-        [uint32]$Type
-    )
-
-    switch ($Type) {
-        0 { [void]$Reader.ReadByte() }
-        1 { [void]$Reader.ReadSByte() }
-        2 { [void]$Reader.ReadUInt16() }
-        3 { [void]$Reader.ReadInt16() }
-        4 { [void]$Reader.ReadUInt32() }
-        5 { [void]$Reader.ReadInt32() }
-        6 { [void]$Reader.ReadSingle() }
-        7 { [void]$Reader.ReadBoolean() }
-        8 { [void](Read-GgufString -Reader $Reader) }
-        9 {
-            $ArrayType = $Reader.ReadUInt32()
-            $ArrayLength = $Reader.ReadUInt64()
-            $FixedWidth = switch ($ArrayType) {
-                0 { 1 }
-                1 { 1 }
-                2 { 2 }
-                3 { 2 }
-                4 { 4 }
-                5 { 4 }
-                6 { 4 }
-                7 { 1 }
-                10 { 8 }
-                11 { 8 }
-                12 { 8 }
-                default { $null }
-            }
-
-            if ($null -ne $FixedWidth) {
-                $BytesToSkip = [int64]($ArrayLength * [uint64]$FixedWidth)
-                [void]$Reader.BaseStream.Seek($BytesToSkip, [System.IO.SeekOrigin]::Current)
-                return
-            }
-
-            for ($Index = 0; $Index -lt $ArrayLength; $Index++) {
-                Skip-GgufValue -Reader $Reader -Type $ArrayType
-            }
-        }
-        10 { [void]$Reader.ReadUInt64() }
-        11 { [void]$Reader.ReadInt64() }
-        12 { [void]$Reader.ReadDouble() }
-        default { throw "Unsupported GGUF metadata type: $Type" }
-    }
-}
-
 function Get-GgufArchitectureHint {
-    param(
-        [string]$ModelPath
-    )
+    param([string]$ModelPath)
 
-    if ([string]::IsNullOrWhiteSpace($ModelPath)) {
-        return $null
-    }
-
+    # The model list only needs architecture. Stop before the tokenizer.
     $ResolvedPath = Resolve-ModelPath -Path $ModelPath
-    if ([string]::IsNullOrWhiteSpace($ResolvedPath) -or -not (Test-Path -LiteralPath $ResolvedPath)) {
-        return $null
+    if ([string]::IsNullOrWhiteSpace($ResolvedPath)) { return $null }
+    if (-not $script:GgufArchitectureCache.ContainsKey($ResolvedPath)) {
+        $script:GgufArchitectureCache[$ResolvedPath] = (Get-GgufMetadata -Path $ResolvedPath -ArchitectureOnly).Architecture
     }
-
-    if ($script:GgufArchitectureCache.ContainsKey($ResolvedPath)) {
-        return $script:GgufArchitectureCache[$ResolvedPath]
-    }
-
-    $Architecture = $null
-
-    try {
-        $Stream = [System.IO.File]::Open($ResolvedPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-        try {
-            $Reader = New-Object System.IO.BinaryReader($Stream)
-            try {
-                $MagicBytes = $Reader.ReadBytes(4)
-                if ($MagicBytes.Length -ne 4 -or [System.Text.Encoding]::ASCII.GetString($MagicBytes) -ne "GGUF") {
-                    throw "The file is not a GGUF model."
-                }
-
-                [void]$Reader.ReadUInt32()
-                [void]$Reader.ReadUInt64()
-                $MetadataCount = $Reader.ReadUInt64()
-
-                for ($Index = 0; $Index -lt $MetadataCount; $Index++) {
-                    $Key = Read-GgufString -Reader $Reader
-                    $Type = $Reader.ReadUInt32()
-
-                    if ($Key -eq "general.architecture") {
-                        if ($Type -eq 8) {
-                            $Architecture = Read-GgufString -Reader $Reader
-                        }
-                        else {
-                            Skip-GgufValue -Reader $Reader -Type $Type
-                        }
-
-                        break
-                    }
-
-                    Skip-GgufValue -Reader $Reader -Type $Type
-                }
-            }
-            finally {
-                if ($Reader) {
-                    $Reader.Dispose()
-                }
-            }
-        }
-        finally {
-            if ($Stream) {
-                $Stream.Dispose()
-            }
-        }
-    }
-    catch {
-    }
-
-    $script:GgufArchitectureCache[$ResolvedPath] = $Architecture
-    return $Architecture
+    return $script:GgufArchitectureCache[$ResolvedPath]
 }
 
 function Test-MmprojFilePath {
@@ -4592,7 +4321,7 @@ function Initialize-JsonWorkspaceFiles {
     Ensure-ModelIndexFile -Path $IndexPath
 }
 
-function Get-ModelIndexData {
+function Read-ModelIndexData {
     param(
         [string]$Path
     )
@@ -4605,6 +4334,13 @@ function Get-ModelIndexData {
         throw "The model index is empty: $Path. Add GGUF models to the scan folder or edit json\model-index.json."
     }
 
+    return $Data
+}
+
+function Get-ModelIndexData {
+    param([string]$Path)
+
+    $Data = Read-ModelIndexData -Path $Path
     $SwitchTimingByPath = @{}
     foreach ($Record in @(Get-ModelSwitchTimingData -Path $ModelSwitchTimingFile).records) {
         if ($Record -and -not [string]::IsNullOrWhiteSpace([string]$Record.model_path)) {
@@ -4832,60 +4568,8 @@ function Test-IsGemma4QatMtpModel {
 }
 
 function Test-HasEmbeddedMtpHead {
-    param(
-        [string]$ResolvedModelPath
-    )
-
-    $ResolvedPath = Resolve-ModelPath -Path $ResolvedModelPath
-    if ([string]::IsNullOrWhiteSpace($ResolvedPath) -or -not (Test-Path -LiteralPath $ResolvedPath -PathType Leaf)) {
-        return $false
-    }
-
-    if ($script:EmbeddedMtpHeadCache.ContainsKey($ResolvedPath)) {
-        return [bool]$script:EmbeddedMtpHeadCache[$ResolvedPath]
-    }
-
-    $HasEmbeddedMtpHead = $false
-    try {
-        $Stream = [System.IO.File]::Open($ResolvedPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-        try {
-            $Reader = New-Object System.IO.BinaryReader($Stream)
-            $Magic = [System.Text.Encoding]::ASCII.GetString($Reader.ReadBytes(4))
-            if ($Magic -ne "GGUF") {
-                throw "Unsupported model format."
-            }
-
-            $Version = $Reader.ReadUInt32()
-            if ($Version -lt 2 -or $Version -gt 3) {
-                throw "Unsupported GGUF version: $Version"
-            }
-
-            $null = $Reader.ReadUInt64()
-            $MetadataCount = $Reader.ReadUInt64()
-            for ($Index = 0; $Index -lt [int]$MetadataCount; $Index++) {
-                $Key = Read-GgufString -Reader $Reader
-                $Type = $Reader.ReadUInt32()
-                if ($Key -match '(^|\.)nextn_predict_layers$') {
-                    $Value = Read-GgufScalarValue -Reader $Reader -Type $Type
-                    $HasEmbeddedMtpHead = $Value -is [ValueType] -and [int64]$Value -gt 0
-                    break
-                }
-                Skip-GgufValue -Reader $Reader -Type $Type
-            }
-        }
-        finally {
-            if ($Reader) {
-                $Reader.Close()
-            }
-            $Stream.Close()
-        }
-    }
-    catch {
-        $HasEmbeddedMtpHead = $false
-    }
-
-    $script:EmbeddedMtpHeadCache[$ResolvedPath] = $HasEmbeddedMtpHead
-    return $HasEmbeddedMtpHead
+    param([string]$ResolvedModelPath)
+    return [bool](Get-GgufMetadata -Path $ResolvedModelPath).EmbeddedMtp
 }
 
 function Test-IsMtpCapableModel {
@@ -5311,13 +4995,13 @@ function Format-ModelCapabilities {
 
     $Capabilities = Resolve-ModelEntryCapabilities -ModelEntry $ModelEntry
     $Flags = @(
-        "Chat:{0}" -f $(if (ConvertTo-BoolFlag $Capabilities.chat) { "Y" } else { "N" }),
-        "Vision:{0}" -f $(if (ConvertTo-BoolFlag $Capabilities.vision) { "Y" } else { "N" }),
-        "Video:{0}" -f $(if (ConvertTo-BoolFlag $Capabilities.video) { "Y" } else { "N" }),
-        "Voice:{0}" -f $(if (ConvertTo-BoolFlag $Capabilities.voice) { "Y" } else { "N" }),
-        "Reasoning:{0}" -f $(if (ConvertTo-BoolFlag $Capabilities.reasoning) { "Y" } else { "N" }),
-        "Tools:{0}" -f $(if (ConvertTo-BoolFlag $Capabilities.tools) { "Y" } else { "N" }),
-        "Embedding:{0}" -f $(if (ConvertTo-BoolFlag $Capabilities.embedding) { "Y" } else { "N" }),
+        "Chat:{0}" -f $(if (ConvertTo-BoolFlag $Capabilities.chat) { "Y" } else { "N" })
+        "Vision:{0}" -f $(if (ConvertTo-BoolFlag $Capabilities.vision) { "Y" } else { "N" })
+        "Video:{0}" -f $(if (ConvertTo-BoolFlag $Capabilities.video) { "Y" } else { "N" })
+        "Voice:{0}" -f $(if (ConvertTo-BoolFlag $Capabilities.voice) { "Y" } else { "N" })
+        "Reasoning:{0}" -f $(if (ConvertTo-BoolFlag $Capabilities.reasoning) { "Y" } else { "N" })
+        "Tools:{0}" -f $(if (ConvertTo-BoolFlag $Capabilities.tools) { "Y" } else { "N" })
+        "Embedding:{0}" -f $(if (ConvertTo-BoolFlag $Capabilities.embedding) { "Y" } else { "N" })
         "Rerank:{0}" -f $(if (ConvertTo-BoolFlag $Capabilities.rerank) { "Y" } else { "N" })
     )
 
@@ -5335,30 +5019,30 @@ function Write-HighlightedCapabilityText {
 
     $Matches = [regex]::Matches($Text, '(?<prefix>(?:^|\s)[^:\s]+:)(?<value>[YN])')
     if ($Matches.Count -eq 0) {
-        Write-Host $Text -NoNewline
+        Write-MenuText $Text -NoNewline
         return
     }
 
     $Cursor = 0
     foreach ($Match in $Matches) {
         if ($Match.Index -gt $Cursor) {
-            Write-Host ($Text.Substring($Cursor, $Match.Index - $Cursor)) -NoNewline
+            Write-MenuText ($Text.Substring($Cursor, $Match.Index - $Cursor)) -NoNewline
         }
 
-        Write-Host ($Match.Groups["prefix"].Value) -NoNewline
+        Write-MenuText ($Match.Groups["prefix"].Value) -NoNewline
         $Value = $Match.Groups["value"].Value
         if ($Value -eq "Y") {
-            Write-Host $Value -NoNewline -ForegroundColor Black -BackgroundColor White
+            Write-MenuText $Value -NoNewline -ForegroundColor Black -BackgroundColor White
         }
         else {
-            Write-Host $Value -NoNewline
+            Write-MenuText $Value -NoNewline
         }
 
         $Cursor = $Match.Index + $Match.Length
     }
 
     if ($Cursor -lt $Text.Length) {
-        Write-Host ($Text.Substring($Cursor)) -NoNewline
+        Write-MenuText ($Text.Substring($Cursor)) -NoNewline
     }
 }
 
@@ -5367,9 +5051,13 @@ function Write-ModelCapabilitiesLine {
         [string]$CapabilityText
     )
 
-    Write-Host "Capabilities : " -NoNewline
-    Write-HighlightedCapabilityText -Text $CapabilityText
-    Write-Host ""
+    $Prefix = 'Capabilities : '
+    foreach ($Line in @(Get-WrappedTextLines $CapabilityText ((Get-MenuWidth) - $Prefix.Length))) {
+        Write-MenuText $Prefix -NoNewline
+        Write-HighlightedCapabilityText -Text $Line
+        Write-MenuText ""
+        $Prefix = ' ' * $Prefix.Length
+    }
 }
 
 function Split-ArgumentLine {
@@ -5484,9 +5172,21 @@ function Get-LlamaServerCapabilities {
     finally { $Process.Dispose() }
 }
 
+function Get-ExtendedLaunchOptionByKey {
+    param([string]$Key)
+    # Only the static option schema is shared across menu sessions.
+    if (-not $script:ExtendedOptionByKey) {
+        $script:ExtendedOptionByKey = @{}
+        foreach ($Option in Get-ExtendedLaunchOptions) {
+            $script:ExtendedOptionByKey[$Option.Key] = $Option
+        }
+    }
+    return $script:ExtendedOptionByKey[$Key]
+}
+
 function Get-LaunchOptionFlag {
     param([string]$Key)
-    $Option = Get-ExtendedLaunchOptions | Where-Object Key -eq $Key | Select-Object -First 1
+    $Option = Get-ExtendedLaunchOptionByKey $Key
     if ($Option) { return $Option.Flag }
     switch ($Key) {
         'CacheTypeK' { return '--cache-type-k' }
@@ -6472,55 +6172,7 @@ function Save-SavedLaunchDefault {
 
 function Get-GgufTrainingContextSize {
     param([string]$Path)
-
-    $ResolvedPath = Resolve-ModelPath -Path $Path
-    if ([string]::IsNullOrWhiteSpace($ResolvedPath) -or -not (Test-Path -LiteralPath $ResolvedPath -PathType Leaf)) {
-        return $null
-    }
-    if ($script:ModelTrainingContextCache.ContainsKey($ResolvedPath)) {
-        return $script:ModelTrainingContextCache[$ResolvedPath]
-    }
-
-    $TrainingContext = $null
-    $Reader = $null
-    $Stream = $null
-    try {
-        $Stream = [System.IO.File]::Open($ResolvedPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-        $Reader = New-Object System.IO.BinaryReader($Stream)
-        if ([System.Text.Encoding]::ASCII.GetString($Reader.ReadBytes(4)) -ne 'GGUF') {
-            throw 'Unsupported model format.'
-        }
-        $Version = $Reader.ReadUInt32()
-        if ($Version -lt 2 -or $Version -gt 3) {
-            throw "Unsupported GGUF version: $Version"
-        }
-        $null = $Reader.ReadUInt64()
-        $MetadataCount = $Reader.ReadUInt64()
-        for ($Index = 0; $Index -lt [int]$MetadataCount; $Index++) {
-            $Key = Read-GgufString -Reader $Reader
-            $Type = $Reader.ReadUInt32()
-            if ($Key -match '(^|\.)(context_length|n_ctx_train)$') {
-                $Value = Read-GgufScalarValue -Reader $Reader -Type $Type
-                if ($Value -is [ValueType] -and [int64]$Value -ge 1024) {
-                    $TrainingContext = [int]$Value
-                    break
-                }
-            }
-            else {
-                Skip-GgufValue -Reader $Reader -Type $Type
-            }
-        }
-    }
-    catch {
-        $TrainingContext = $null
-    }
-    finally {
-        if ($Reader) { $Reader.Close() }
-        elseif ($Stream) { $Stream.Close() }
-    }
-
-    $script:ModelTrainingContextCache[$ResolvedPath] = $TrainingContext
-    return $TrainingContext
+    return (Get-GgufMetadata -Path $Path).Context
 }
 
 function Set-LlamaContextArgument {
@@ -7582,7 +7234,7 @@ function Test-InteractiveConsole {
 
 function Get-ConsoleWidth {
     try {
-        return [Math]::Max(80, $Host.UI.RawUI.WindowSize.Width)
+        return [Math]::Max(48, $Host.UI.RawUI.WindowSize.Width)
     }
     catch {
         return 100
@@ -7599,70 +7251,33 @@ function Get-ConsoleHeight {
 }
 
 function Get-ConsolePageSize {
-    try {
-        return [Math]::Max(8, $Host.UI.RawUI.WindowSize.Height - 12)
-    }
-    catch {
-        return 14
-    }
+    param([int]$Reserved = 10)
+    return [Math]::Max(1, (Get-ConsoleHeight) - $Reserved)
 }
 
 function Get-TextDisplayWidth {
-    param(
-        [string]$Text
-    )
+    param([string]$Text)
 
-    $SafeText = if ($null -eq $Text) { "" } else { [string]$Text }
-    $Width = 0
-    foreach ($Char in $SafeText.ToCharArray()) {
-        $Code = [int][char]$Char
-        if (
-            ($Code -ge 0x1100 -and $Code -le 0x115F) -or
-            ($Code -ge 0x2E80 -and $Code -le 0xA4CF) -or
-            ($Code -ge 0xAC00 -and $Code -le 0xD7A3) -or
-            ($Code -ge 0xF900 -and $Code -le 0xFAFF) -or
-            ($Code -ge 0xFE10 -and $Code -le 0xFE6F) -or
-            ($Code -ge 0xFF00 -and $Code -le 0xFF60) -or
-            ($Code -ge 0xFFE0 -and $Code -le 0xFFE6)
-        ) {
-            $Width += 2
-        }
-        else {
-            $Width += 1
-        }
-    }
-
-    return $Width
+    # The same double-column ranges as the launcher grid. Count matches in
+    # .NET instead of running a PowerShell loop for every character.
+    return $Text.Length + [regex]::Matches($Text, '[\u1100-\u115F\u2E80-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE10-\uFE6F\uFF00-\uFF60\uFFE0-\uFFE6]').Count
 }
 
 function Get-FitText {
-    param(
-        [string]$Text,
-        [int]$Width
-    )
+    param([string]$Text, [int]$Width, [string]$Ellipsis = '...')
 
-    $SafeText = if ($null -eq $Text) { "" } else { [string]$Text }
-    if ($Width -lt 4) {
-        return $SafeText
+    if ($Width -lt 4 -or ($Text.Length -le $Width -and (Get-TextDisplayWidth $Text) -le $Width)) {
+        return $Text
     }
-
-    if ((Get-TextDisplayWidth -Text $SafeText) -le $Width) {
-        return $SafeText
+    $Limit = [Math]::Max(1, $Width - $Ellipsis.Length)
+    $Length = [Math]::Min($Text.Length, $Limit)
+    while ($true) {
+        $Slice = $Text.Substring(0, $Length)
+        $Extra = (Get-TextDisplayWidth $Slice) - $Limit
+        if ($Extra -le 0) { return $Slice + $Ellipsis }
+        # Each character takes at most two columns, so this never over-trims.
+        $Length -= [int][Math]::Ceiling($Extra / 2)
     }
-
-    $Builder = New-Object System.Text.StringBuilder
-    $CurrentWidth = 0
-    $Limit = [Math]::Max(1, $Width - 3)
-    foreach ($Char in $SafeText.ToCharArray()) {
-        $CharWidth = Get-TextDisplayWidth -Text ([string]$Char)
-        if (($CurrentWidth + $CharWidth) -gt $Limit) {
-            break
-        }
-        [void]$Builder.Append($Char)
-        $CurrentWidth += $CharWidth
-    }
-
-    return $Builder.ToString() + "..."
 }
 
 function Format-BilingualText {
@@ -7797,7 +7412,7 @@ function Write-StatusAsciiCard {
     $LabelWidth = [Math]::Min(24, [Math]::Max(16, [int](($Fields | ForEach-Object {
                         Get-TextDisplayWidth -Text (Format-BilingualText -ChineseText $_.ChineseLabel -EnglishText $_.EnglishLabel)
                     } | Measure-Object -Maximum).Maximum)))
-    $ValueWidth = [Math]::Max(20, $InnerWidth - $LabelWidth - 3)
+    $ValueWidth = $InnerWidth - $LabelWidth - 3
 
     foreach ($Field in $Fields) {
         $Label = Format-BilingualText -ChineseText $Field.ChineseLabel -EnglishText $Field.EnglishLabel
@@ -7831,7 +7446,7 @@ function Write-StatusAsciiCard {
 function Write-StatusCardDashboard {
     param([object[]]$Fields)
 
-    $Width = [Math]::Min(132, [Math]::Max(80, (Get-ConsoleWidth) - 2))
+    $Width = [Math]::Min(132, [Math]::Max(46, (Get-ConsoleWidth) - 2))
     $Cards = @(
         [pscustomobject]@{ Key = 'Overview'; Title = 'OVERVIEW / 總覽' },
         [pscustomobject]@{ Key = 'Model'; Title = 'MODEL / 模型與上下文' },
@@ -7862,39 +7477,21 @@ function Write-StatusCardDashboard {
 }
 
 function Get-WrappedTextLines {
-    param(
-        [string]$Text,
-        [int]$Width
-    )
+    param([string]$Text, [int]$Width)
 
-    $SafeText = if ($null -eq $Text) { "" } else { [string]$Text }
-    if ($Width -lt 8) {
-        return @($SafeText)
-    }
-
-    $Lines = New-Object System.Collections.Generic.List[string]
-    foreach ($SourceLine in ($SafeText -split "\r?\n")) {
-        $WorkingLine = $SourceLine.Trim()
-        if ([string]::IsNullOrWhiteSpace($WorkingLine)) {
-            $Lines.Add("")
-            continue
+    # Console columns, including CJK, rather than UTF-16 code unit counts.
+    foreach ($SourceLine in ($Text -split "\r?\n")) {
+        $Line = $SourceLine.Trim()
+        while ((Get-TextDisplayWidth $Line) -gt $Width -and $Width -ge 8) {
+            $Slice = Get-FitText $Line $Width -Ellipsis ''
+            $Break = $Slice.Length
+            $Space = $Slice.LastIndexOf(' ')
+            if ($Space -gt ($Break / 2)) { $Break = $Space }
+            $Line.Substring(0, $Break).TrimEnd()
+            $Line = $Line.Substring($Break).TrimStart()
         }
-
-        while ($WorkingLine.Length -gt $Width) {
-            $Slice = $WorkingLine.Substring(0, $Width)
-            $BreakIndex = $Slice.LastIndexOf(" ")
-            if ($BreakIndex -lt [Math]::Max(10, [Math]::Floor($Width * 0.45))) {
-                $BreakIndex = $Width
-            }
-
-            $Lines.Add($WorkingLine.Substring(0, $BreakIndex).TrimEnd())
-            $WorkingLine = $WorkingLine.Substring($BreakIndex).TrimStart()
-        }
-
-        $Lines.Add($WorkingLine)
+        $Line
     }
-
-    return @($Lines.ToArray())
 }
 
 function Write-WrappedInfoLine {
@@ -7905,9 +7502,10 @@ function Write-WrappedInfoLine {
         [string]$TextColor = "Gray"
     )
 
-    $Width = Get-ConsoleWidth
+    $Width = if ($MenuFrame) { $MenuFrame.Width + 2 } else { Get-ConsoleWidth }
     $SafePrefix = if ($null -eq $Prefix) { "" } else { [string]$Prefix }
-    $ContentWidth = [Math]::Max(20, $Width - $SafePrefix.Length - 2)
+    $PrefixWidth = Get-TextDisplayWidth $SafePrefix
+    $ContentWidth = [Math]::Max(20, $Width - $PrefixWidth - 2)
     $Lines = @(Get-WrappedTextLines -Text $Text -Width $ContentWidth)
 
     if ($Lines.Count -eq 0) {
@@ -7915,9 +7513,9 @@ function Write-WrappedInfoLine {
     }
 
     for ($Index = 0; $Index -lt $Lines.Count; $Index++) {
-        $CurrentPrefix = if ($Index -eq 0) { $SafePrefix } else { (" " * $SafePrefix.Length) }
-        Write-Host $CurrentPrefix -NoNewline -ForegroundColor $PrefixColor
-        Write-Host $Lines[$Index] -ForegroundColor $TextColor
+        $CurrentPrefix = if ($Index -eq 0) { $SafePrefix } else { (" " * $PrefixWidth) }
+        Write-MenuText $CurrentPrefix -NoNewline -ForegroundColor $PrefixColor
+        Write-MenuText $Lines[$Index] -ForegroundColor $TextColor
     }
 }
 
@@ -7925,12 +7523,30 @@ function Read-ConsoleKey {
     return $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
 }
 
+function Read-MenuKey {
+    param([switch]$EditingNumber, [switch]$CanMoveLeft, [switch]$CanMoveRight)
+    $Key = Read-ConsoleKey
+    # Use the same path as Enter, including validation and edit invalidation.
+    if ($Key.VirtualKeyCode -eq 39 -and -not $CanMoveRight) {
+        return [pscustomobject]@{ VirtualKeyCode = 13; Character = [char]13 }
+    }
+    if ($Key.VirtualKeyCode -eq 8 -or ($Key.VirtualKeyCode -eq 37 -and -not $CanMoveLeft)) {
+        $Code = if ($EditingNumber) { 8 } else { 27 }
+        return [pscustomobject]@{ VirtualKeyCode = $Code; Character = [char]$Code }
+    }
+    return $Key
+}
+
+function Read-MenuConfirmationKey {
+    do { $Key = Read-MenuKey } until ($Key.VirtualKeyCode -in 13, 32, 27)
+    return $Key.VirtualKeyCode
+}
+
 function Wait-StatusViewAction {
     while ($true) {
-        $Key = Read-ConsoleKey
+        $Key = Read-MenuKey
         switch ($Key.VirtualKeyCode) {
-            13 { return "Exit" }
-            27 { return "Exit" }
+            { $_ -in 13, 32, 27 } { return "Exit" }
             default {
                 if ($Key.Character -match '^[Rr]$') {
                     return "Refresh"
@@ -7940,18 +7556,166 @@ function Wait-StatusViewAction {
     }
 }
 
-function Show-MenuHeader {
-    param(
-        [string]$Title,
-        [string]$Subtitle
-    )
-
-    Clear-Host
-    Write-Host $Title -ForegroundColor Cyan
-    if ($Subtitle) {
-        Write-Host $Subtitle -ForegroundColor DarkGray
+function New-MenuFrame {
+    if ($Host.Name -ne 'ConsoleHost' -or -not $Host.UI.SupportsVirtualTerminal -or [Console]::IsOutputRedirected) {
+        return $null
     }
-    Write-Host ("".PadLeft([Math]::Min((Get-ConsoleWidth) - 1, 72), "=")) -ForegroundColor DarkGray
+
+    # Menu functions own a local frame. Their drawing helpers share it via
+    # PowerShell's dynamic scope. Other screens keep normal Write-Host output.
+    $Escape = [char]27
+    $Buffer = [System.Text.StringBuilder]::new(4096)
+    [void]$Buffer.Append("$Escape[H")
+    return @{
+        Width = [Math]::Min(144, (Get-ConsoleWidth) - 2)
+        Buffer = $Buffer
+        Colors = @{ Black=30; DarkCyan=36; Gray=37; Green=92; Yellow=93; Cyan=96; White=97 }
+    }
+}
+
+function Write-MenuText {
+    param([string]$Object, [string]$ForegroundColor, [string]$BackgroundColor, [switch]$NoNewline)
+
+    if (-not $MenuFrame) {
+        Write-Host @PSBoundParameters
+        return
+    }
+    $Buffer = $MenuFrame.Buffer
+    $Escape = [char]27
+    if ($ForegroundColor) { [void]$Buffer.Append("$Escape[$($MenuFrame.Colors[$ForegroundColor])m") }
+    if ($BackgroundColor) { [void]$Buffer.Append("$Escape[$($MenuFrame.Colors[$BackgroundColor] + 10)m") }
+    [void]$Buffer.Append($Object.Replace([string]$Escape, ''))
+    if ($ForegroundColor -or $BackgroundColor) { [void]$Buffer.Append("$Escape[0m") }
+    if (-not $NoNewline) { [void]$Buffer.AppendLine("$Escape[K") }
+}
+
+function Get-MenuWidth {
+    if ($MenuFrame) { return $MenuFrame.Width }
+    return [Math]::Min(144, (Get-ConsoleWidth) - 2)
+}
+
+function Show-MenuHeader {
+    param([string]$Title, [string]$Subtitle, [string]$Position)
+
+    if (-not $MenuFrame) { Clear-Host }
+    $Width = Get-MenuWidth
+    $Brand = ' llama.cpp '
+    $CaptionWidth = $Width - $Brand.Length - 2 - $Position.Length
+    $Caption = Get-FitText $Title $CaptionWidth
+    Write-MenuText $Brand -ForegroundColor Black -BackgroundColor Cyan -NoNewline
+    Write-MenuText ('  ' + (Add-StatusCardPadding $Caption $CaptionWidth)) -ForegroundColor White -NoNewline
+    Write-MenuText $Position -ForegroundColor Cyan
+    if ($Subtitle) {
+        foreach ($Line in @(Get-WrappedTextLines $Subtitle ($Width - 2))) {
+            Write-MenuText "  $Line" -ForegroundColor Gray
+        }
+    }
+    Write-MenuText ('-' * $Width) -ForegroundColor DarkCyan
+}
+
+function Write-MenuRow {
+    param([string]$Name, [int]$Number, [bool]$Selected, [string]$Info, [switch]$Warning, [int]$Count)
+
+    $Width = Get-MenuWidth
+    $Marker = if ($Selected) { '>' } else { ' ' }
+    $Key = "[$Number]".PadLeft($Count.ToString().Length + 2)
+    $Prefix = "$Marker $Key  "
+    $Suffix = if ($Info) { "  $Info  " } else { ' ' }
+    $Space = $Width - $Prefix.Length - (Get-TextDisplayWidth $Suffix)
+    $Name = Get-FitText $Name $Space
+    $Body = (Add-StatusCardPadding $Name $Space) + $Suffix
+    if ($Selected) {
+        # Paint the entire row together to avoid split CJK cells in conhost.
+        Write-MenuText ($Prefix + $Body) -ForegroundColor Black -BackgroundColor Cyan
+    }
+    else {
+        $Color = if ($Warning) { 'Yellow' } else { 'Gray' }
+        Write-MenuText $Prefix -ForegroundColor Cyan -NoNewline
+        Write-MenuText $Body -ForegroundColor $Color
+    }
+}
+
+function Write-MenuKeys {
+    param([string]$Text)
+    $Width = Get-MenuWidth
+    Write-MenuText ('-' * $Width) -ForegroundColor DarkCyan
+    foreach ($Line in @(Get-WrappedTextLines $Text ($Width - 2))) {
+        Write-MenuText "  $Line" -ForegroundColor Cyan
+    }
+    if ($MenuFrame) {
+        # Home and overwrite in one console write. Erase the unused tail when
+        # a shorter description replaces a longer one, without a blank frame.
+        [void]$MenuFrame.Buffer.Append("$([char]27)[J")
+        [Console]::Write($MenuFrame.Buffer.ToString())
+    }
+}
+
+function Get-ListNavigationIndex {
+    param([int]$Code, [int]$Index, [int]$Count, [int]$PageSize)
+
+    # Up/down change the absolute selection, so paging follows automatically.
+    switch ($Code) {
+        38 { return ($Index + $Count - 1) % $Count }
+        40 { return ($Index + 1) % $Count }
+        35 { return $Count - 1 }
+        36 { return 0 }
+        { $_ -in 33, 37 } { return [Math]::Max(0, $Index - $PageSize) }
+        { $_ -in 34, 39 } { return [Math]::Min($Count - 1, $Index + $PageSize) }
+    }
+    return $Index
+}
+
+function Write-ListMenuKeys {
+    param([int]$Count, [bool]$CanMoveLeft, [bool]$CanMoveRight, [string]$Digits, [string]$Extra)
+    if ($Digits) {
+        $Hint = if ([long]$Digits -gt $Count -or [long]$Digits -eq 0) { "超出範圍 1-$Count" } else { '右鍵/Enter/Space 確認' }
+        Write-MenuKeys "編號 $Digits   $Hint   左鍵/Backspace 刪除   Esc 取消"
+        return
+    }
+    $Keys = if ($CanMoveRight) { '右鍵翻頁  Enter/Space 確認' } else { '右鍵/Enter/Space 確認' }
+    if ($Count -gt 9) { $Keys += '  數字定位' }
+    $LeftHint = if ($CanMoveLeft) { '左鍵上頁  Backspace 返回' } else { '左鍵/Backspace 返回' }
+    Write-MenuKeys "上下移動  $Keys  $LeftHint$Extra"
+}
+
+function Read-ListMenuKey {
+    param([ref]$Index, [int]$Count, [int]$PageSize, [ref]$Digits, [string]$Extra)
+
+    $PageStart = $Index.Value - ($Index.Value % $PageSize)
+    $CanMoveLeft = -not $Digits.Value -and $PageStart -gt 0
+    $CanMoveRight = -not $Digits.Value -and ($PageStart + $PageSize -lt $Count)
+    Write-ListMenuKeys $Count $CanMoveLeft $CanMoveRight $Digits.Value $Extra
+    $Key = Read-MenuKey -EditingNumber:([bool]$Digits.Value) -CanMoveLeft:$CanMoveLeft -CanMoveRight:$CanMoveRight
+    $Code = $Key.VirtualKeyCode
+    if ($Code -eq 27 -and $Digits.Value) {
+        $Digits.Value = ''
+        return
+    }
+    if ($Code -in 33..40) {
+        $Digits.Value = ''
+        $Index.Value = Get-ListNavigationIndex $Code $Index.Value $Count $PageSize
+        return
+    }
+    if ($Code -eq 8 -or $Key.Character -match '^[0-9]$') {
+        if ($Code -eq 8) {
+            $Digits.Value = $Digits.Value.Substring(0, $Digits.Value.Length - 1)
+        }
+        elseif ($Digits.Value.Length -lt 10) {
+            # Allow an extra digit to make out-of-range input visible.
+            $Digits.Value += $Key.Character.ToString()
+        }
+        $Number = [long]$Digits.Value
+        if ($Count -le 9) { $Digits.Value = '' }
+        if ($Number -ge 1 -and $Number -le $Count) {
+            $Index.Value = [int]$Number - 1
+            if ($Count -le 9) { return [pscustomobject]@{ VirtualKeyCode = 13 } }
+        }
+        return
+    }
+    if ($Digits.Value -and ($Code -notin 13, 32 -or [long]$Digits.Value -lt 1 -or [long]$Digits.Value -gt $Count)) {
+        return
+    }
+    return $Key
 }
 
 function Show-ListMenu {
@@ -7962,46 +7726,42 @@ function Show-ListMenu {
         [int]$SelectedIndex = 0
     )
 
-    if (-not $Items -or $Items.Count -eq 0) {
-        return $null
-    }
-
+    if (-not $Items -or $Items.Count -eq 0) { return $null }
     $Index = [Math]::Max(0, [Math]::Min($SelectedIndex, $Items.Count - 1))
 
+    $Digits = ''
     while ($true) {
-        Show-MenuHeader -Title $Title -Subtitle $Subtitle
-
-        for ($ItemIndex = 0; $ItemIndex -lt $Items.Count; $ItemIndex++) {
-            $Item = $Items[$ItemIndex]
-            $IsSelected = $ItemIndex -eq $Index
-            $Prefix = if ($IsSelected) { ">" } else { " " }
-            $Color = if ($IsSelected) { "Black" } else { "Gray" }
-            $Background = if ($IsSelected) { "DarkCyan" } else { "Black" }
-            $Name = Get-FitText -Text $Item.Name -Width ([Math]::Max(20, (Get-ConsoleWidth) - 6))
-            Write-Host ("{0} {1}" -f $Prefix, $Name) -ForegroundColor $Color -BackgroundColor $Background
-            if ($Item.Description) {
-                Write-Host ("    {0}" -f $Item.Description) -ForegroundColor DarkGray
+        $MenuFrame = New-MenuFrame
+        $Width = Get-MenuWidth
+        $PageSize = Get-ConsolePageSize -Reserved 14
+        $PageStart = [int][Math]::Floor($Index / $PageSize) * $PageSize
+        $PageEnd = [Math]::Min($Items.Count, $PageStart + $PageSize)
+        Show-MenuHeader -Title $Title -Subtitle $Subtitle -Position ("{0} / {1}" -f ($Index + 1), $Items.Count)
+        for ($i = $PageStart; $i -lt $PageEnd; $i++) {
+            $Name = [string]$Items[$i].Name
+            if ($Name -match '^([^/]{1,18}) / (.+)$' -and (Get-TextDisplayWidth $Matches[1]) -le 20) {
+                $Name = (Add-StatusCardPadding $Matches[1] 22) + $Matches[2]
             }
+            Write-MenuRow -Name $Name -Number ($i + 1) -Selected ($i -eq $Index) -Warning:($Items[$i].Value -eq 'Stop') -Count $Items.Count
         }
 
-        Write-Host ""
-        Write-Host (Format-BilingualText -ChineseText "使用上下方向鍵移動，按 Enter 或 Space 確認，Esc 返回。" -EnglishText "Use Up/Down to move. Press Enter or Space to confirm. Esc returns.") -ForegroundColor Yellow
-        $Key = Read-ConsoleKey
-
+        $Selected = $Items[$Index]
+        Write-MenuText ''
+        if ((Get-TextDisplayWidth $Selected.Name) -gt ($Width - 7 - $Items.Count.ToString().Length)) {
+            foreach ($Line in @(Get-WrappedTextLines $Selected.Name ($Width - 4))) {
+                Write-MenuText "    $Line" -ForegroundColor White
+            }
+        }
+        foreach ($Line in @(Get-WrappedTextLines $Selected.Description ($Width - 4))) {
+            Write-MenuText "    $Line" -ForegroundColor Gray
+        }
+        $Key = Read-ListMenuKey ([ref]$Index) $Items.Count $PageSize ([ref]$Digits) ''
+        $MenuFrame = $null
+        if (-not $Key) { continue }
         switch ($Key.VirtualKeyCode) {
-            38 { $Index = if ($Index -le 0) { $Items.Count - 1 } else { $Index - 1 } }
-            40 { $Index = if ($Index -ge ($Items.Count - 1)) { 0 } else { $Index + 1 } }
             13 { return $Items[$Index].Value }
             32 { return $Items[$Index].Value }
             27 { return $null }
-            default {
-                if ($Key.Character -match '^\d$') {
-                    $HotIndex = [int]$Key.Character.ToString() - 1
-                    if ($HotIndex -ge 0 -and $HotIndex -lt $Items.Count) {
-                        return $Items[$HotIndex].Value
-                    }
-                }
-            }
         }
     }
 }
@@ -8326,22 +8086,11 @@ function Show-ModelSeriesMenu {
         }
     }
 
+    $FilteredSeries = $Series
+    $Filter = ''
+    $Digits = ''
     while ($true) {
-        $FilteredSeries = @(
-            if ([string]::IsNullOrWhiteSpace($SearchText)) {
-                $Series
-            }
-            else {
-                $Series | Where-Object {
-                    ([string]$_.Name -like "*$SearchText*") -or
-                    ([string]$_.Key -like "*$SearchText*")
-                }
-            }
-        )
-        if ($FilteredSeries.Count -eq 0) {
-            $FilteredSeries = @($Series)
-            $SearchText = ""
-        }
+        $MenuFrame = New-MenuFrame
         if ($SelectedIndex -ge $FilteredSeries.Count) {
             $SelectedIndex = $FilteredSeries.Count - 1
         }
@@ -8351,35 +8100,25 @@ function Show-ModelSeriesMenu {
 
         $PageSize = Get-ConsolePageSize
         $PageStart = [Math]::Floor($SelectedIndex / $PageSize) * $PageSize
-        $VisibleSeries = @($FilteredSeries | Select-Object -Skip $PageStart -First $PageSize)
-        $SearchLabel = if ([string]::IsNullOrWhiteSpace($SearchText)) { "" } else { " | filter: $SearchText" }
-        Show-MenuHeader -Title (Format-BilingualText -ChineseText "選擇模型系列" -EnglishText "Select Model Series") -Subtitle (Format-BilingualText -ChineseText ("先選擇基礎模型家族，/ 搜尋，PageUp/PageDown 翻頁，按 E 可編輯索引檔。{0}" -f $SearchLabel) -EnglishText ("Choose a base model family. / searches, PageUp/PageDown pages, E edits the index.{0}" -f $SearchLabel))
+        $PageEnd = [Math]::Min($FilteredSeries.Count, $PageStart + $PageSize) - 1
+        $VisibleSeries = $FilteredSeries[$PageStart..$PageEnd]
+        $Position = "{0} / {1}" -f ($SelectedIndex + 1), $FilteredSeries.Count
+        Show-MenuHeader -Title '模型系列 / Model series' -Subtitle $Filter -Position $Position
 
+        $InfoFormat = if ((Get-MenuWidth) -lt 66) { "{0}/{1} 可用" } else { "{0,3} / {1,-3} 可用 Available" }
         for ($VisibleIndex = 0; $VisibleIndex -lt $VisibleSeries.Count; $VisibleIndex++) {
             $Index = $PageStart + $VisibleIndex
             $SeriesEntry = $VisibleSeries[$VisibleIndex]
             $IsSelected = $Index -eq $SelectedIndex
-            $Prefix = if ($IsSelected) { ">" } else { " " }
-            $Foreground = if ($IsSelected) { "Black" } else { "Gray" }
-            $Background = if ($IsSelected) { "DarkCyan" } else { "Black" }
-            $Summary = if ($SeriesEntry.Count -eq 1) { "1 variant" } else { "{0} variants" -f $SeriesEntry.Count }
-            if ($SeriesEntry.AvailableCount -lt $SeriesEntry.Count) {
-                $Summary = "{0} | {1} available" -f $Summary, $SeriesEntry.AvailableCount
-            }
-
-            $DisplayText = "{0} [{1}]" -f $SeriesEntry.Name, $Summary
-            Write-Host ("{0} {1}" -f $Prefix, (Get-FitText -Text $DisplayText -Width ([Math]::Max(30, (Get-ConsoleWidth) - 6)))) -ForegroundColor $Foreground -BackgroundColor $Background
+            $Info = $InfoFormat -f $SeriesEntry.AvailableCount, $SeriesEntry.Count
+            Write-MenuRow $SeriesEntry.Name ($Index + 1) $IsSelected $Info -Count $FilteredSeries.Count -Warning:($SeriesEntry.AvailableCount -lt $SeriesEntry.Count)
         }
-
-        Write-Host ""
-        Write-Host (Format-BilingualText -ChineseText ("位置 {0}/{1}，顯示 {2}-{3}。上下移動，/ 搜尋，PageUp/PageDown 翻頁，Enter 開啟，E 編輯，Esc 返回。" -f ($SelectedIndex + 1), $FilteredSeries.Count, ($PageStart + 1), ($PageStart + $VisibleSeries.Count)) -EnglishText ("Item {0}/{1}, showing {2}-{3}. Up/Down moves, / searches, PageUp/PageDown pages, Enter opens, E edits, Esc returns." -f ($SelectedIndex + 1), $FilteredSeries.Count, ($PageStart + 1), ($PageStart + $VisibleSeries.Count))) -ForegroundColor Yellow
-        $Key = Read-ConsoleKey
-
+        Write-MenuText ''
+        Write-WrappedInfoLine -Prefix '  > ' -Text $FilteredSeries[$SelectedIndex].Name -TextColor White
+        $Key = Read-ListMenuKey ([ref]$SelectedIndex) $FilteredSeries.Count $PageSize ([ref]$Digits) '  / 搜尋  E 編輯'
+        $MenuFrame = $null
+        if (-not $Key) { continue }
         switch ($Key.VirtualKeyCode) {
-            33 { $SelectedIndex = [Math]::Max(0, $SelectedIndex - $PageSize) }
-            34 { $SelectedIndex = [Math]::Min($FilteredSeries.Count - 1, $SelectedIndex + $PageSize) }
-            38 { $SelectedIndex = if ($SelectedIndex -le 0) { $FilteredSeries.Count - 1 } else { $SelectedIndex - 1 } }
-            40 { $SelectedIndex = if ($SelectedIndex -ge ($FilteredSeries.Count - 1)) { 0 } else { $SelectedIndex + 1 } }
             13 { return [pscustomobject]@{ Action = "Open"; Group = $FilteredSeries[$SelectedIndex] } }
             32 { return [pscustomobject]@{ Action = "Open"; Group = $FilteredSeries[$SelectedIndex] } }
             27 { return [pscustomobject]@{ Action = "Back"; Group = $null } }
@@ -8387,6 +8126,22 @@ function Show-ModelSeriesMenu {
                 if ($Key.Character -eq '/') {
                     Write-Host ""
                     $SearchText = Read-Host (Format-BilingualText -ChineseText "搜尋模型系列（留空清除）" -EnglishText "Search model series (blank clears)")
+                    $Filter = ''
+                    $FilteredSeries = $Series
+                    if (-not [string]::IsNullOrWhiteSpace($SearchText)) {
+                        $Pattern = [WildcardPattern]::Escape($SearchText)
+                        $Results = @(
+                            $Series | Where-Object {
+                                ([string]$_.Name -like "*$Pattern*") -or
+                                ([string]$_.Key -like "*$Pattern*")
+                            }
+                        )
+                        if ($Results.Count) {
+                            $FilteredSeries = $Results
+                            $Filter = "搜尋 / Filter: $SearchText"
+                        }
+                        else { $Filter = "找不到 / No match: $SearchText  |  顯示全部 / All" }
+                    }
                     $SelectedIndex = 0
                     continue
                 }
@@ -8394,16 +8149,25 @@ function Show-ModelSeriesMenu {
                 if ($Key.Character -match '^[Ee]$') {
                     return [pscustomobject]@{ Action = "Edit"; Group = $null }
                 }
-
-                if ($Key.Character -match '^\d$') {
-                    $HotIndex = [int]$Key.Character.ToString() - 1
-                    if ($HotIndex -ge 0 -and $HotIndex -lt $VisibleSeries.Count) {
-                        return [pscustomobject]@{ Action = "Open"; Group = $VisibleSeries[$HotIndex] }
-                    }
-                }
             }
         }
     }
+}
+
+function Write-ModelFileRow {
+    param([hashtable]$Rows, [string]$Path, [string]$Name, [int]$Number, [bool]$Selected, [int]$Count)
+
+    # The index and file sizes are fixed for this picker session. Check the
+    # highlighted file again so changes on disk are visible when selecting it.
+    if (-not $Rows.ContainsKey($Path)) {
+        $Resolved = Resolve-ModelPath $Path
+        $Rows[$Path] = @{ Path = $Resolved; Size = Get-ModelFileSizeLabel $Path; Exists = [IO.File]::Exists($Resolved) }
+    }
+    elseif ($Selected) { $Rows[$Path].Exists = [IO.File]::Exists($Rows[$Path].Path) }
+    $File = $Rows[$Path]
+    $StateText = if ($File.Exists) { 'OK' } else { 'Missing' }
+    $Info = "{0,12}  {1,7}" -f $File.Size, $StateText
+    Write-MenuRow $Name $Number $Selected $Info -Count $Count -Warning:(-not $File.Exists)
 }
 
 function Show-ModelVariantMenu {
@@ -8429,23 +8193,12 @@ function Show-ModelVariantMenu {
         }
     }
 
+    $FileRows = @{}
+    $FilteredModels = $SeriesEntry.Models
+    $Filter = ''
+    $Digits = ''
     while ($true) {
-        $FilteredModels = @(
-            if ([string]::IsNullOrWhiteSpace($SearchText)) {
-                $SeriesEntry.Models
-            }
-            else {
-                $SeriesEntry.Models | Where-Object {
-                    ([string]$_.name -like "*$SearchText*") -or
-                    ([string]$_.path -like "*$SearchText*") -or
-                    ([string]$_.notes -like "*$SearchText*")
-                }
-            }
-        )
-        if ($FilteredModels.Count -eq 0) {
-            $FilteredModels = @($SeriesEntry.Models)
-            $SearchText = ""
-        }
+        $MenuFrame = New-MenuFrame
         if ($SelectedIndex -ge $FilteredModels.Count) {
             $SelectedIndex = $FilteredModels.Count - 1
         }
@@ -8453,77 +8206,65 @@ function Show-ModelVariantMenu {
             $SelectedIndex = 0
         }
 
-        $PageSize = Get-ConsolePageSize
+        $PageSize = Get-ConsolePageSize -Reserved 17
         $PageStart = [Math]::Floor($SelectedIndex / $PageSize) * $PageSize
-        $VisibleModels = @($FilteredModels | Select-Object -Skip $PageStart -First $PageSize)
-        $SearchLabel = if ([string]::IsNullOrWhiteSpace($SearchText)) { "" } else { " | filter: $SearchText" }
-        Show-MenuHeader -Title (Format-BilingualText -ChineseText "選擇模型版本" -EnglishText "Select Model Variant") -Subtitle (Format-BilingualText -ChineseText ("為 {0} 選擇版本，/ 搜尋，PageUp/PageDown 翻頁，按 E 可編輯索引檔。{1}" -f $SeriesEntry.Name, $SearchLabel) -EnglishText ("Choose a variant for {0}. / searches, PageUp/PageDown pages, E edits the index.{1}" -f $SeriesEntry.Name, $SearchLabel))
+        $PageEnd = [Math]::Min($FilteredModels.Count, $PageStart + $PageSize) - 1
+        $VisibleModels = $FilteredModels[$PageStart..$PageEnd]
+        $Position = "{0} / {1}" -f ($SelectedIndex + 1), $FilteredModels.Count
+        $Context = if ($Filter) { "$($SeriesEntry.Name)   |   $Filter" } else { $SeriesEntry.Name }
+        Show-MenuHeader -Title '模型版本 / Model variants' -Subtitle $Context -Position $Position
 
         for ($VisibleIndex = 0; $VisibleIndex -lt $VisibleModels.Count; $VisibleIndex++) {
             $Index = $PageStart + $VisibleIndex
             $Model = $VisibleModels[$VisibleIndex]
             $IsSelected = $Index -eq $SelectedIndex
-            $ModelPathResolved = Resolve-ModelPath -Path $Model.path
-            $Exists = Test-Path -LiteralPath $ModelPathResolved
-            $SizeLabel = Get-ModelFileSizeLabel -Path $Model.path
-            $Prefix = if ($IsSelected) { ">" } else { " " }
-            $Foreground = if ($IsSelected) { "Black" } else { "Gray" }
-            $Background = if ($IsSelected) { "DarkCyan" } else { "Black" }
-            $StateText = if ($Exists) { "OK" } else { "Missing" }
-            $Summary = "{0} {1} [{2}] {3}" -f $SizeLabel, $Model.name, $StateText, (Format-ModelCapabilities -ModelEntry $Model)
-            Write-Host ("{0} {1}" -f $Prefix, (Get-FitText -Text $Summary -Width ([Math]::Max(30, (Get-ConsoleWidth) - 6)))) -ForegroundColor $Foreground -BackgroundColor $Background
-            if ($Model.notes) {
-                Write-Host ("    {0}" -f $Model.notes) -ForegroundColor DarkGray
-            }
-            $SwitchSummary = Get-ModelSwitchTimingSummary -ModelEntry $Model
-            if ($SwitchSummary) {
-                Write-Host ("    {0}" -f $SwitchSummary) -ForegroundColor DarkGray
-            }
+            Write-ModelFileRow $FileRows $Model.path $Model.name ($Index + 1) $IsSelected $FilteredModels.Count
         }
 
         $SelectedModel = $FilteredModels[$SelectedIndex]
-        $SelectedModelPath = Resolve-ModelPath -Path $SelectedModel.path
-        Write-Host ""
-        Write-Host ("Series       : {0}" -f $SeriesEntry.Name) -ForegroundColor Cyan
-        Write-Host ("Name         : {0}" -f $SelectedModel.name) -ForegroundColor Cyan
-        Write-Host ("Path         : {0}" -f $SelectedModelPath)
-        Write-Host ("Size         : {0}" -f ((Get-ModelFileSizeLabel -Path $SelectedModel.path).TrimStart("[").TrimEnd("]")))
+        $SelectedModelPath = $FileRows[$SelectedModel.path].Path
+        Write-MenuText ''
+        Write-WrappedInfoLine -Prefix '  > ' -Text $SelectedModel.name -TextColor White
+        Write-WrappedInfoLine -Prefix '    ' -Text $SelectedModelPath
         Write-ModelCapabilitiesLine -CapabilityText (Format-ModelCapabilities -ModelEntry $SelectedModel)
         foreach ($DetailLine in @(Get-ModelSwitchTimingDetailLines -ModelEntry $SelectedModel)) {
-            Write-Host $DetailLine
+            Write-WrappedInfoLine -Text $DetailLine
         }
-        if ($SelectedModel.notes) {
-            Write-Host ("Notes        : {0}" -f $SelectedModel.notes) -ForegroundColor DarkGray
-        }
-        Write-Host ""
-        Write-Host (Format-BilingualText -ChineseText ("位置 {0}/{1}，顯示 {2}-{3}。上下移動，/ 搜尋，PageUp/PageDown 翻頁，Enter 確認，E 編輯，Esc 返回。" -f ($SelectedIndex + 1), $FilteredModels.Count, ($PageStart + 1), ($PageStart + $VisibleModels.Count)) -EnglishText ("Item {0}/{1}, showing {2}-{3}. Up/Down moves, / searches, PageUp/PageDown pages, Enter confirms, E edits, Esc returns." -f ($SelectedIndex + 1), $FilteredModels.Count, ($PageStart + 1), ($PageStart + $VisibleModels.Count))) -ForegroundColor Yellow
-
-        $Key = Read-ConsoleKey
+        if ($SelectedModel.notes) { Write-WrappedInfoLine -Prefix 'Notes        : ' -Text $SelectedModel.notes }
+        $Key = Read-ListMenuKey ([ref]$SelectedIndex) $FilteredModels.Count $PageSize ([ref]$Digits) '  / 搜尋  E 編輯'
+        $MenuFrame = $null
+        if (-not $Key) { continue }
         switch ($Key.VirtualKeyCode) {
-            33 { $SelectedIndex = [Math]::Max(0, $SelectedIndex - $PageSize) }
-            34 { $SelectedIndex = [Math]::Min($FilteredModels.Count - 1, $SelectedIndex + $PageSize) }
-            38 { $SelectedIndex = if ($SelectedIndex -le 0) { $FilteredModels.Count - 1 } else { $SelectedIndex - 1 } }
-            40 { $SelectedIndex = if ($SelectedIndex -ge ($FilteredModels.Count - 1)) { 0 } else { $SelectedIndex + 1 } }
-            13 { return [pscustomobject]@{ Action = "Select"; Model = $SelectedModel } }
-            32 { return [pscustomobject]@{ Action = "Select"; Model = $SelectedModel } }
+            13 { return [pscustomobject]@{ Action = "Select"; Model = $FilteredModels[$SelectedIndex] } }
+            32 { return [pscustomobject]@{ Action = "Select"; Model = $FilteredModels[$SelectedIndex] } }
             27 { return [pscustomobject]@{ Action = "Back"; Model = $null } }
             default {
                 if ($Key.Character -eq '/') {
                     Write-Host ""
                     $SearchText = Read-Host (Format-BilingualText -ChineseText "搜尋模型版本（留空清除）" -EnglishText "Search model variants (blank clears)")
+                    $Filter = ''
+                    $FilteredModels = $SeriesEntry.Models
+                    if (-not [string]::IsNullOrWhiteSpace($SearchText)) {
+                        $Pattern = [WildcardPattern]::Escape($SearchText)
+                        $Results = @(
+                            $SeriesEntry.Models | Where-Object {
+                                ([string]$_.name -like "*$Pattern*") -or
+                                ([string]$_.path -like "*$Pattern*") -or
+                                ([string]$_.notes -like "*$Pattern*")
+                            }
+                        )
+                        if ($Results.Count) {
+                            $FilteredModels = $Results
+                            $Filter = "搜尋 / Filter: $SearchText"
+                        }
+                        else { $Filter = "找不到 / No match: $SearchText  |  顯示全部 / All" }
+                    }
                     $SelectedIndex = 0
                     continue
                 }
 
                 if ($Key.Character -match '^[Ee]$') {
                     return [pscustomobject]@{ Action = "Edit"; Model = $null }
-                }
-
-                if ($Key.Character -match '^\d$') {
-                    $HotIndex = [int]$Key.Character.ToString() - 1
-                    if ($HotIndex -ge 0 -and $HotIndex -lt $VisibleModels.Count) {
-                        return [pscustomobject]@{ Action = "Select"; Model = $VisibleModels[$HotIndex] }
-                    }
                 }
             }
         }
@@ -8619,50 +8360,38 @@ function Get-VisionSelectableModels {
         [AllowNull()][string]$PrimaryModelPath
     )
 
-    $SearchRoots = New-Object System.Collections.Generic.List[string]
+    $SearchRoots = [Collections.Generic.List[string]]::new()
+    $SeenRoots = @{}
     $ResolvedPrimaryModelPath = Resolve-ModelPath -Path $PrimaryModelPath
-    if (-not [string]::IsNullOrWhiteSpace($ResolvedPrimaryModelPath)) {
-        $PrimaryDirectory = Split-Path -Parent $ResolvedPrimaryModelPath
-        if (-not [string]::IsNullOrWhiteSpace($PrimaryDirectory) -and (Test-Path -LiteralPath $PrimaryDirectory -PathType Container)) {
+    if ($ResolvedPrimaryModelPath) {
+        $PrimaryDirectory = [IO.Path]::GetDirectoryName($ResolvedPrimaryModelPath)
+        if ([IO.Directory]::Exists($PrimaryDirectory)) {
             $SearchRoots.Add($PrimaryDirectory)
+            $SeenRoots[$PrimaryDirectory] = $true
         }
     }
     foreach ($ConfiguredPath in @(Get-ConfiguredModelScanPaths)) {
-        if (-not [string]::IsNullOrWhiteSpace($ConfiguredPath) -and (Test-Path -LiteralPath $ConfiguredPath -PathType Container)) {
-            $SearchRoots.Add((Resolve-Path -LiteralPath $ConfiguredPath).Path)
+        if (-not $SeenRoots.ContainsKey($ConfiguredPath) -and [IO.Directory]::Exists($ConfiguredPath)) {
+            $SearchRoots.Add($ConfiguredPath)
+            $SeenRoots[$ConfiguredPath] = $true
         }
     }
 
-    $IndexData = Get-ModelIndexData -Path $IndexPath
+    # Only directory paths are needed here. Avoid re-probing every model.
+    $IndexData = Read-ModelIndexData -Path $IndexPath
     foreach ($ModelEntry in @($IndexData.models)) {
-        if (-not $ModelEntry -or -not $ModelEntry.PSObject.Properties["path"]) {
-            continue
-        }
-
+        if (-not $ModelEntry.path) { continue }
         $ResolvedModelPath = Resolve-ModelPath -Path ([string]$ModelEntry.path)
-        if ([string]::IsNullOrWhiteSpace($ResolvedModelPath) -or -not (Test-Path -LiteralPath $ResolvedModelPath -PathType Leaf)) {
-            continue
-        }
-
-        $ModelDirectory = Split-Path -Parent $ResolvedModelPath
-        if (-not [string]::IsNullOrWhiteSpace($ModelDirectory) -and (Test-Path -LiteralPath $ModelDirectory -PathType Container)) {
+        if (-not $ResolvedModelPath) { continue }
+        $ModelDirectory = [IO.Path]::GetDirectoryName($ResolvedModelPath)
+        if ($ModelDirectory -and -not $SeenRoots.ContainsKey($ModelDirectory) -and [IO.File]::Exists($ResolvedModelPath)) {
             $SearchRoots.Add($ModelDirectory)
+            $SeenRoots[$ModelDirectory] = $true
         }
     }
 
-    $SeenRoots = @{}
     $SeenMmprojPaths = @{}
-    $Candidates = foreach ($Root in @($SearchRoots)) {
-        if ([string]::IsNullOrWhiteSpace($Root)) {
-            continue
-        }
-
-        $ResolvedRoot = Resolve-ModelPath -Path $Root
-        if ([string]::IsNullOrWhiteSpace($ResolvedRoot) -or $SeenRoots.ContainsKey($ResolvedRoot)) {
-            continue
-        }
-        $SeenRoots[$ResolvedRoot] = $true
-
+    $Candidates = foreach ($ResolvedRoot in $SearchRoots) {
         foreach ($Projector in @(Get-ChildItem -LiteralPath $ResolvedRoot -File -Filter "*mmproj*.gguf" -ErrorAction SilentlyContinue)) {
             $ResolvedMmprojPath = Resolve-ModelPath -Path $Projector.FullName
             if ([string]::IsNullOrWhiteSpace($ResolvedMmprojPath) -or $SeenMmprojPaths.ContainsKey($ResolvedMmprojPath)) {
@@ -8805,8 +8534,7 @@ function Sync-LaunchConfigVisionSelection {
         }
     }
 
-    $PrimaryModelEntry = Get-ModelIndexEntryByPath -IndexPath $IndexPath -ResolvedModelPath $Config.ModelPath
-    $AutoCandidate = Resolve-DefaultVisionModelCandidate -IndexPath $IndexPath -PrimaryModelEntry $PrimaryModelEntry -PrimaryModelPath $Config.ModelPath
+    $AutoCandidate = Resolve-DefaultVisionModelCandidate -IndexPath $IndexPath -PrimaryModelPath $Config.ModelPath
     Set-LaunchConfigVisionSelection -Config $Config -VisionCandidate $AutoCandidate -SelectionMode "auto"
 }
 
@@ -8832,49 +8560,37 @@ function Show-VisionCandidateMenu {
         }
     }
 
+    $FileRows = @{}
+    $Digits = ''
     while ($true) {
-        Show-MenuHeader -Title (Format-BilingualText -ChineseText "選擇視覺 Mmproj" -EnglishText "Select Vision Mmproj") -Subtitle (Format-BilingualText -ChineseText "選擇視覺 projector 檔案（mmproj），按 E 可編輯索引檔。" -EnglishText "Choose a vision projector file (mmproj). Press E to edit the index file.")
-
-        for ($Index = 0; $Index -lt $VisionCandidates.Count; $Index++) {
+        $MenuFrame = New-MenuFrame
+        $PageSize = Get-ConsolePageSize
+        $PageStart = [int][Math]::Floor($SelectedIndex / $PageSize) * $PageSize
+        $Position = "{0} / {1}" -f ($SelectedIndex + 1), $VisionCandidates.Count
+        Show-MenuHeader -Title '視覺投影檔 / Vision mmproj' -Position $Position
+        for ($Index = $PageStart; $Index -lt [Math]::Min($PageStart + $PageSize, $VisionCandidates.Count); $Index++) {
             $VisionCandidate = $VisionCandidates[$Index]
             $IsSelected = $Index -eq $SelectedIndex
-            $MmprojPathResolved = [string]$VisionCandidate.MmprojPath
-            $Exists = Test-Path -LiteralPath $MmprojPathResolved
-            $SizeLabel = Get-ModelFileSizeLabel -Path $MmprojPathResolved
-            $Prefix = if ($IsSelected) { ">" } else { " " }
-            $Foreground = if ($IsSelected) { "Black" } else { "Gray" }
-            $Background = if ($IsSelected) { "DarkCyan" } else { "Black" }
-            $StateText = if ($Exists) { "OK" } else { "Missing" }
-            $Summary = "{0} {1} [{2}]" -f $SizeLabel, (Get-VisionCandidatePrimaryLabel -VisionCandidate $VisionCandidate), $StateText
-            Write-Host ("{0} {1}" -f $Prefix, (Get-FitText -Text $Summary -Width ([Math]::Max(30, (Get-ConsoleWidth) - 6)))) -ForegroundColor $Foreground -BackgroundColor $Background
+            $Name = Get-VisionCandidatePrimaryLabel $VisionCandidate
+            Write-ModelFileRow $FileRows $VisionCandidate.MmprojPath $Name ($Index + 1) $IsSelected $VisionCandidates.Count
         }
 
         $SelectedCandidate = $VisionCandidates[$SelectedIndex]
         $SelectedMmprojPath = [string]$SelectedCandidate.MmprojPath
-        Write-Host ""
-        Write-Host ("{0}: {1}" -f (Format-BilingualText -ChineseText "主模型" -EnglishText "Primary Model"), $(if ([string]::IsNullOrWhiteSpace($PrimaryModelPath)) { "(none)" } else { [System.IO.Path]::GetFileName($PrimaryModelPath) })) -ForegroundColor Cyan
-        Write-Host ("{0}: {1}" -f "Mmproj", $(if ([string]::IsNullOrWhiteSpace($SelectedMmprojPath)) { "(none)" } else { $SelectedMmprojPath })) -ForegroundColor Green
-        Write-Host ("{0}: {1}" -f (Format-BilingualText -ChineseText "大小" -EnglishText "Size"), ((Get-ModelFileSizeLabel -Path $SelectedMmprojPath).TrimStart("[").TrimEnd("]")))
-        Write-Host ""
-        Write-Host (Format-BilingualText -ChineseText "使用上下方向鍵移動，Enter 或 Space 確認，E 編輯 model-index.json，Esc 返回。" -EnglishText "Use Up/Down to move. Enter or Space confirms. E edits model-index.json. Esc returns.") -ForegroundColor Yellow
-
-        $Key = Read-ConsoleKey
+        Write-MenuText ""
+        $MainName = if ($PrimaryModelPath) { [System.IO.Path]::GetFileName($PrimaryModelPath) } else { '(none)' }
+        Write-WrappedInfoLine -Prefix '  主模型 / Model   ' -Text $MainName
+        Write-WrappedInfoLine -Prefix '  Mmproj           ' -Text $SelectedMmprojPath -TextColor White
+        $Key = Read-ListMenuKey ([ref]$SelectedIndex) $VisionCandidates.Count $PageSize ([ref]$Digits) '  E 編輯'
+        $MenuFrame = $null
+        if (-not $Key) { continue }
         switch ($Key.VirtualKeyCode) {
-            38 { $SelectedIndex = if ($SelectedIndex -le 0) { $VisionCandidates.Count - 1 } else { $SelectedIndex - 1 } }
-            40 { $SelectedIndex = if ($SelectedIndex -ge ($VisionCandidates.Count - 1)) { 0 } else { $SelectedIndex + 1 } }
-            13 { return [pscustomobject]@{ Action = "Select"; Candidate = $SelectedCandidate } }
-            32 { return [pscustomobject]@{ Action = "Select"; Candidate = $SelectedCandidate } }
+            13 { return [pscustomobject]@{ Action = "Select"; Candidate = $VisionCandidates[$SelectedIndex] } }
+            32 { return [pscustomobject]@{ Action = "Select"; Candidate = $VisionCandidates[$SelectedIndex] } }
             27 { return [pscustomobject]@{ Action = "Back"; Candidate = $null } }
             default {
                 if ($Key.Character -match '^[Ee]$') {
                     return [pscustomobject]@{ Action = "Edit"; Candidate = $null }
-                }
-
-                if ($Key.Character -match '^\d$') {
-                    $HotIndex = [int]$Key.Character.ToString() - 1
-                    if ($HotIndex -ge 0 -and $HotIndex -lt $VisionCandidates.Count) {
-                        return [pscustomobject]@{ Action = "Select"; Candidate = $VisionCandidates[$HotIndex] }
-                    }
                 }
             }
         }
@@ -9612,11 +9328,8 @@ function Show-BenchmarkFlow {
     $CommandLine = "& {0} {1}" -f (ConvertTo-PowerShellCommandToken -Value ([string]$Definition.Executable)), ((@($Definition.Arguments) | ForEach-Object { ConvertTo-PowerShellCommandToken -Value ([string]$_) }) -join " ")
     Write-WrappedInfoLine -Prefix "CMD : " -Text $CommandLine -PrefixColor Cyan -TextColor Green
     Write-Host ""
-    Write-Host (Format-BilingualText -ChineseText "按 Enter 開始；Esc 取消。" -EnglishText "Press Enter to start; Esc cancels.") -ForegroundColor Yellow
-    $Key = Read-ConsoleKey
-    if ($Key.VirtualKeyCode -eq 27) {
-        return
-    }
+    Write-Host '右鍵/Enter/Space 開始 / Start     左鍵/Backspace/Esc 取消' -ForegroundColor Yellow
+    if ((Read-MenuConfirmationKey) -eq 27) { return }
 
     Show-MenuHeader -Title $Definition.Title -Subtitle (Format-BilingualText -ChineseText "正在執行 benchmark，這可能需要一點時間。" -EnglishText "Benchmark is running; this may take a while.")
     $StartedAt = Get-Date
@@ -9693,17 +9406,17 @@ function Show-BenchmarkFlow {
 
 function Show-MainLauncherMenu {
     $Options = @(
-        [pscustomobject]@{ Name = Format-BilingualText -ChineseText "快速啟動" -EnglishText "Quick Start"; Description = Format-BilingualText -ChineseText "先選模型，再選背景服務或 Web UI。" -EnglishText "Pick a model, then choose background service or Web UI."; Value = "QuickStart" },
-        [pscustomobject]@{ Name = Format-BilingualText -ChineseText "調校後啟動" -EnglishText "Tune And Launch"; Description = Format-BilingualText -ChineseText "先選模型，再編輯參數矩陣後啟動。" -EnglishText "Pick a model, edit a parameter matrix, then start."; Value = "TuneLaunch" },
-        [pscustomobject]@{ Name = Format-BilingualText -ChineseText "效能測試" -EnglishText "Benchmark"; Description = Format-BilingualText -ChineseText "用懶人模式跑 llama-bench，測速度、長上下文或批次甜點。" -EnglishText "Run llama-bench with easy presets for speed, long context, or batch sweet spots."; Value = "Benchmark" },
+        [pscustomobject]@{ Name = Format-BilingualText -ChineseText "快速啟動" -EnglishText "Quick Start"; Description = Format-BilingualText -ChineseText "套用設定檔，或選模型與啟動模式。" -EnglishText "Use a profile or choose a model and launch mode."; Value = "QuickStart" },
+        [pscustomobject]@{ Name = Format-BilingualText -ChineseText "調校後啟動" -EnglishText "Tune And Launch"; Description = Format-BilingualText -ChineseText "選擇模型、調整參數，儲存或啟動。" -EnglishText "Select a model, tune settings, then save or launch."; Value = "TuneLaunch" },
+        [pscustomobject]@{ Name = Format-BilingualText -ChineseText "效能測試" -EnglishText "Benchmark"; Description = Format-BilingualText -ChineseText "測試推理速度、長上下文或批次大小。" -EnglishText "Benchmark speed, long context or batch size."; Value = "Benchmark" },
         [pscustomobject]@{ Name = Format-BilingualText -ChineseText "服務狀態" -EnglishText "Server Status"; Description = Format-BilingualText -ChineseText "顯示追蹤中的服務狀態、執行參數與 GPU 卸載摘要。" -EnglishText "Show tracked server status, runtime settings, and GPU offload summary."; Value = "Status" },
-        [pscustomobject]@{ Name = Format-BilingualText -ChineseText "維護" -EnglishText "Maintenance"; Description = Format-BilingualText -ChineseText "刪除已儲存設定檔，或修改模型掃描路徑。" -EnglishText "Delete saved profiles or edit model scan paths."; Value = "Maintenance" },
+        [pscustomobject]@{ Name = Format-BilingualText -ChineseText "維護" -EnglishText "Maintenance"; Description = Format-BilingualText -ChineseText "管理或匯出設定檔，修改模型掃描路徑。" -EnglishText "Manage or export profiles and edit scan paths."; Value = "Maintenance" },
         [pscustomobject]@{ Name = Format-BilingualText -ChineseText "停止目前服務" -EnglishText "Stop Running Server"; Description = Format-BilingualText -ChineseText "停止目前被追蹤的 llama.cpp 服務。" -EnglishText "Stop the currently tracked llama.cpp server."; Value = "Stop" },
         [pscustomobject]@{ Name = Format-BilingualText -ChineseText "llama-server 說明" -EnglishText "llama-server Help"; Description = Format-BilingualText -ChineseText "顯示目前已安裝 llama-server.exe 的完整 --help 輸出。" -EnglishText "Show the exact --help output from the installed llama-server.exe."; Value = "Help" },
         [pscustomobject]@{ Name = Format-BilingualText -ChineseText "離開" -EnglishText "Exit"; Description = Format-BilingualText -ChineseText "不做變更直接離開啟動器。" -EnglishText "Leave the launcher without changing anything."; Value = "Exit" }
     )
 
-    return Show-ListMenu -Title (Format-BilingualText -ChineseText "llama.cpp 啟動器" -EnglishText "llama.cpp Launcher") -Subtitle (Format-BilingualText -ChineseText "先選擇快速啟動或調校後啟動，工具型功能也保留在這裡。" -EnglishText "Choose Quick Start or Tune And Launch first. Utility actions stay here too.") -Items $Options
+    return Show-ListMenu -Title '啟動器 / Launcher' -Subtitle '主選單 / Main menu     [1-8] 快捷選擇 / Shortcuts' -Items $Options
 }
 
 function Show-MaintenanceMenu {
@@ -10488,7 +10201,7 @@ function Get-LaunchConfigValueText {
             } catch { return '無法偵測 / Detection failed' }
         }
     }
-    if (@(Get-ExtendedLaunchOptions | Where-Object Key -eq $Item.Key).Count -gt 0) {
+    if (Get-ExtendedLaunchOptionByKey $Item.Key) {
         if ([string]::IsNullOrWhiteSpace([string]$Config[$Item.Key])) { return '留空：沿用預設 / Default' }
         return [string]$Config[$Item.Key]
     }
@@ -10753,7 +10466,7 @@ function Get-LaunchConfigItemHelp {
         $Item
     )
 
-    $Option = Get-ExtendedLaunchOptions | Where-Object Key -eq $Item.Key | Select-Object -First 1
+    $Option = Get-ExtendedLaunchOptionByKey $Item.Key
     if ($Option) { return [pscustomobject]@{ Purpose="$($Option.Flag): $($Option.Hint)"; Recommendation='留空保留預設；依所選版本支援情況調整。 / Blank preserves defaults; check selected binary support.' } }
 
     switch ([string]$Item.Key) {
@@ -11221,13 +10934,12 @@ function Get-LaunchConfigChoiceDescription {
 function Show-LaunchConfigItemHelp {
     param(
         [System.Collections.IDictionary]$Config,
-        $Item
+        $Item,
+        [string]$CurrentValue = (Get-LaunchConfigValueText -Config $Config -Item $Item)
     )
 
     $Help = Get-LaunchConfigItemHelp -Config $Config -Item $Item
-    $CurrentValue = Get-LaunchConfigValueText -Config $Config -Item $Item
 
-    Write-Host (Format-BilingualText -ChineseText "詳細說明" -EnglishText "Details") -ForegroundColor DarkCyan
     Write-WrappedInfoLine `
         -Prefix ((Format-BilingualText -ChineseText "目前值" -EnglishText "Current") + " : ") `
         -Text $CurrentValue `
@@ -11577,7 +11289,7 @@ function Edit-LaunchConfigItem {
         }
         "extendedOption" {
             $Value = Read-ConfigInput -Label $Item.Label -CurrentValue ([string]$Config[$Item.Key]) -CurrentDisplayValue (Get-LaunchConfigValueText -Config $Config -Item $Item) -Hint $Item.Hint
-            $Option = Get-ExtendedLaunchOptions | Where-Object Key -eq $Item.Key | Select-Object -First 1
+            $Option = Get-ExtendedLaunchOptionByKey $Item.Key
             Assert-ExtendedLaunchValue -Option $Option -Value $Value
             $Config[$Item.Key] = if ($Option.Kind -eq 'text') { $Value } else { $Value.Trim() }
         }
@@ -11885,8 +11597,7 @@ function Show-LaunchConfigCommandExport {
     catch {
     }
 
-    Write-Host (Format-BilingualText -ChineseText "按 Enter 返回調校頁面..." -EnglishText "Press Enter to return to tune page...") -ForegroundColor Yellow
-    Read-Host | Out-Null
+    Wait-MenuContinue
 }
 
 function Show-LaunchConfigProfileExport {
@@ -11899,26 +11610,23 @@ function Show-LaunchConfigProfileExport {
     Write-Host (Format-BilingualText -ChineseText "已輸出一鍵啟動設定檔。" -EnglishText "One-shot profile launcher exported.") -ForegroundColor Green
     Write-BilingualField -ChineseLabel "檔案" -EnglishLabel "File" -ChineseValue ([string]$Export.Path) -EnglishValue ([string]$Export.Path) -ForegroundColor Cyan
     Write-BilingualField -ChineseLabel "模型" -EnglishLabel "Model" -ChineseValue ([string]$Export.ResolvedModelPath) -EnglishValue ([string]$Export.ResolvedModelPath)
-    Write-Host (Format-BilingualText -ChineseText "按 Enter 返回調校頁面..." -EnglishText "Press Enter to return to tune page...") -ForegroundColor Yellow
-    Read-Host | Out-Null
+    Wait-MenuContinue
 }
 
 function Get-LaunchConfigCardLines {
     param(
         $Item,
-        [System.Collections.IDictionary]$Config,
         [int]$Width,
-        [bool]$Selected
+        [string]$CurrentValue
     )
 
-    $InnerWidth = [Math]::Max(20, $Width - 2)
-    $Label = Get-FitText -Text ([string]$Item.Label) -Width $InnerWidth
-    $Value = Get-FitText -Text (Get-LaunchConfigValueText -Config $Config -Item $Item) -Width $InnerWidth
-    $Marker = if ($Selected) { ">" } else { " " }
-    $LabelAndValue = Get-FitText -Text ("{0}{1}: {2}" -f $Marker, $Label, $Value) -Width $InnerWidth
-    # Grid borders are rendered by Show-LaunchConfigGrid so neighbouring cards
-    # share their vertical and horizontal lines instead of drawing duplicates.
-    return (Add-StatusCardPadding -Text $LabelAndValue -Width $InnerWidth)
+    $LabelWidth = [int][Math]::Floor(($Width - 4) * 0.54)
+    $ValueWidth = $Width - 4 - $LabelWidth
+    $Label = [string]$Item.Label
+    if ((Get-TextDisplayWidth $Label) -gt $LabelWidth) { $Label = ($Label -split ' / ', 2)[0] }
+    $Label = Get-FitText $Label $LabelWidth
+    $Value = Get-FitText $CurrentValue $ValueWidth
+    return (Add-StatusCardPadding $Label $LabelWidth) + '  ' + (Add-StatusCardPadding $Value $ValueWidth)
 }
 
 function Get-LaunchConfigGroups {
@@ -11963,92 +11671,76 @@ function Show-LaunchConfigGrid {
     $Items = Get-LaunchConfigItems
     $SelectedIndex = 0
     $PageIndex = 0
+    $PreviousSize = 0
+    $PreviousWidth = 0
+    $Cells = @{}
+    $Tabs = @('F1 基本','F2 GPU','F3 草稿','F4 KV','F5 取樣','F6 推理','F7 服務','F8 啟動')
+    $TabLabels = @(foreach ($Tab in $Tabs) { Add-StatusCardPadding (' ' + $Tab) 10 })
 
     while ($true) {
-        $Width = Get-ConsoleWidth
+        $MenuFrame = New-MenuFrame
+        $Width = Get-MenuWidth
         $Height = Get-ConsoleHeight
-        $ColumnGap = 0
-        $MinTwoColumnCellWidth = 28
-        # Prefer readable model and draft names over an artificially narrow
-        # grid; on wide terminals each of the two cards can use 72 columns.
-        $MaxTwoColumnCellWidth = 72
-        $ColumnCount = if (($Width - $ColumnGap) -ge ($MinTwoColumnCellWidth * 2)) { 2 } else { 1 }
-        # Reserve enough lines below the grid for current value, choices,
-        # purpose, recommendation, and navigation.  Taller terminals
-        # automatically receive more cards per page.
-        $ReservedDetailRows = 20
-        $AvailableGridRows = [Math]::Max(3, [Math]::Floor(([Math]::Max(7, $Height - $ReservedDetailRows) - 1) / 2))
-        $CardsPerPage = [Math]::Max($ColumnCount * 3, $AvailableGridRows * $ColumnCount)
-        $Pages = @(Get-LaunchConfigPages -Items $Items -CardsPerPage $CardsPerPage)
+        $ColumnCount = if ($Width -ge 76) { 2 } else { 1 }
+        $CellWidth = [int][Math]::Floor(($Width - 3 * ($ColumnCount - 1)) / $ColumnCount)
+        $CardsPerPage = $ColumnCount * [Math]::Max(3, $Height - 20)
+        if ($CardsPerPage -ne $PreviousSize) {
+            $Pages = @(Get-LaunchConfigPages -Items $Items -CardsPerPage $CardsPerPage)
+            $PreviousSize = $CardsPerPage
+        }
+        if ($CellWidth -ne $PreviousWidth) {
+            $Cells.Clear()
+            $PreviousWidth = $CellWidth
+        }
         $PageCount = $Pages.Count
         $PageIndex = [Math]::Max(0, [Math]::Min($PageIndex, $PageCount - 1))
         $CurrentPage = $Pages[$PageIndex]
         $VisibleItems = @($CurrentPage.Items)
         $SelectedIndex = [Math]::Max(0, [Math]::Min($SelectedIndex, $VisibleItems.Count - 1))
 
-        Show-MenuHeader -Title (Format-BilingualText -ChineseText "調校後啟動" -EnglishText "Tune And Launch") -Subtitle ((Format-BilingualText -ChineseText "方向鍵移動；F1–F8 跳分類；Tab／PgUp／PgDn 翻頁。" -EnglishText "Arrows move; F1-F8 jump categories; Tab/PgUp/PgDn changes pages.") + "  $($CurrentPage.Title) [$($CurrentPage.Number)/$($CurrentPage.Count)]")
-        if ($ColumnCount -eq 2) {
-            $CellWidth = [Math]::Max($MinTwoColumnCellWidth, [Math]::Min($MaxTwoColumnCellWidth, [Math]::Floor(($Width - $ColumnGap) / 2)))
+        Show-MenuHeader -Title '調校後啟動 / Tune and launch' -Subtitle "$($CurrentPage.Title)   [$($CurrentPage.Number)/$($CurrentPage.Count)]"
+        $TabsPerLine = if ($Width -lt 80) { 4 } else { 8 }
+        for ($i = 0; $i -lt $TabLabels.Count; $i++) {
+            $Tab = $TabLabels[$i]
+            if ($CurrentPage.Title.StartsWith("F$($i + 1) ")) {
+                Write-MenuText $Tab -ForegroundColor Black -BackgroundColor Cyan -NoNewline
+            }
+            else { Write-MenuText $Tab -ForegroundColor Gray -NoNewline }
+            if ((($i + 1) % $TabsPerLine) -eq 0) { Write-MenuText '' }
         }
-        else {
-            $CellWidth = [Math]::Max(24, $Width - 2)
-        }
-        $RowCount = [Math]::Ceiling($VisibleItems.Count / $ColumnCount)
+        Write-MenuText ''
         $SelectedItem = $VisibleItems[$SelectedIndex]
-        $CellInnerWidth = $CellWidth - 2
-
-        for ($Row = 0; $Row -lt $RowCount; $Row++) {
-            $Cards = @()
-            for ($Column = 0; $Column -lt $ColumnCount; $Column++) {
-                $ItemIndex = ($Row * $ColumnCount) + $Column
-                if ($ItemIndex -lt $VisibleItems.Count) {
-                    $Cards += [pscustomobject]@{ Lines = Get-LaunchConfigCardLines -Item $VisibleItems[$ItemIndex] -Config $Config -Width $CellWidth -Selected ($ItemIndex -eq $SelectedIndex); Selected = ($ItemIndex -eq $SelectedIndex) }
-                }
-                else {
-                    $Cards += $null
+        for ($i = 0; $i -lt $VisibleItems.Count; $i++) {
+            $Selected = $i -eq $SelectedIndex
+            $Item = $VisibleItems[$i]
+            if (-not $Cells.ContainsKey($Item.Key)) {
+                $Value = Get-LaunchConfigValueText -Config $Config -Item $Item
+                $Cells[$Item.Key] = @{
+                    Value = $Value
+                    Text = Get-LaunchConfigCardLines -Item $Item -Width $CellWidth -CurrentValue $Value
                 }
             }
-
-            # Draw one top border followed by one shared separator per row.
-            # This saves a terminal line for every adjacent row and avoids
-            # double-thick borders between cards.
-            if ($Row -eq 0) {
-                for ($Column = 0; $Column -lt $ColumnCount; $Column++) {
-                    $Prefix = if ($Column -eq 0) { "+" } else { "" }
-                    Write-Host ($Prefix + ("-" * $CellInnerWidth) + "+") -NoNewline -ForegroundColor Gray
-                }
-                Write-Host ""
-            }
-
-            Write-Host "|" -NoNewline -ForegroundColor Gray
-            for ($Column = 0; $Column -lt $ColumnCount; $Column++) {
-                $Card = $Cards[$Column]
-                $Line = if ($null -eq $Card) { " " * $CellInnerWidth } else { [string]$Card.Lines }
-                # Windows Console can corrupt wide CJK characters when a
-                # partially written cell switches background colour.  The
-                # leading '>' already marks selection, so use a foreground
-                # highlight and retain the shared grid's stable background.
-                $Foreground = if ($null -ne $Card -and $Card.Selected) { "Cyan" } else { "Gray" }
-                $Background = "Black"
-                Write-Host $Line -NoNewline -ForegroundColor $Foreground -BackgroundColor $Background
-                Write-Host "|" -NoNewline -ForegroundColor Gray
-            }
-            Write-Host ""
-
-            for ($Column = 0; $Column -lt $ColumnCount; $Column++) {
-                $Prefix = if ($Column -eq 0) { "+" } else { "" }
-                Write-Host ($Prefix + ("-" * $CellInnerWidth) + "+") -NoNewline -ForegroundColor Gray
-            }
-            Write-Host ""
+            $Marker = if ($Selected) { '> ' } else { '  ' }
+            $Line = $Marker + $Cells[$Item.Key].Text
+            $Color = if ($Selected) { 'Cyan' } else { 'Gray' }
+            Write-MenuText $Line -ForegroundColor $Color -NoNewline
+            if ((($i + 1) % $ColumnCount) -eq 0 -or $i -eq ($VisibleItems.Count - 1)) { Write-MenuText '' }
+            else { Write-MenuText ' | ' -ForegroundColor DarkCyan -NoNewline }
         }
 
-        Write-Host ""
-        Write-Host ("{0}: {1}" -f (Format-BilingualText -ChineseText "目前選取" -EnglishText "Selected"), $SelectedItem.Label) -ForegroundColor Cyan
-        Show-LaunchConfigItemHelp -Config $Config -Item $SelectedItem
-        Write-Host ""
-        Write-Host (Format-BilingualText -ChineseText "Enter／Space 編輯；F1–F8 跳分類（F8 儲存／啟動）；Tab 翻頁；Esc 返回。" -EnglishText "Enter/Space edits; F1-F8 jumps categories (F8 actions); Tab changes pages; Esc returns.") -ForegroundColor Yellow
+        Write-MenuText ('-' * $Width) -ForegroundColor DarkCyan
+        Write-WrappedInfoLine -Prefix '  > ' -Text $SelectedItem.Label -TextColor White
+        Show-LaunchConfigItemHelp -Config $Config -Item $SelectedItem -CurrentValue $Cells[$SelectedItem.Key].Value
+        $CanMoveLeft = ($SelectedIndex % $ColumnCount) -gt 0
+        $CanMoveRight = $ColumnCount -eq 2 -and ($SelectedIndex % 2) -eq 0 -and ($SelectedIndex + 1) -lt $VisibleItems.Count
+        $KeyHint = if ($CanMoveRight) { '右鍵移至右欄  Enter/Space 選擇' } else { '右鍵/Enter/Space 選擇' }
+        $LeftHint = if ($CanMoveLeft) { '左鍵移至左欄  Backspace 返回' } else { '左鍵/Backspace 返回' }
+        Write-MenuKeys "上下換列  $KeyHint  $LeftHint  F1-F8 分類"
 
-        $Key = Read-ConsoleKey
+        $MenuFrame = $null
+        $Key = Read-MenuKey -CanMoveLeft:$CanMoveLeft -CanMoveRight:$CanMoveRight
+        # An edit, model change or auto tune can affect fields on other tabs.
+        if ($Key.VirtualKeyCode -in @(13, 32)) { $Cells.Clear() }
         if ($Key.VirtualKeyCode -ge 112 -and $Key.VirtualKeyCode -le 119) {
             $TargetGroup = @(Get-LaunchConfigGroups)[$Key.VirtualKeyCode - 112].Key
             for ($Index = 0; $Index -lt $Pages.Count; $Index++) {
@@ -12057,24 +11749,27 @@ function Show-LaunchConfigGrid {
             continue
         }
         switch ($Key.VirtualKeyCode) {
-            37 {
-                if ($ColumnCount -eq 2 -and ($SelectedIndex % 2) -eq 1) {
-                    $SelectedIndex--
-                }
-            }
-            39 {
-                if ($ColumnCount -eq 2 -and ($SelectedIndex % 2) -eq 0 -and ($SelectedIndex + 1) -lt $VisibleItems.Count) {
-                    $SelectedIndex++
-                }
-            }
-            38 {
-                if (($SelectedIndex - $ColumnCount) -ge 0) {
-                    $SelectedIndex -= $ColumnCount
+            37 { $SelectedIndex-- }
+            39 { $SelectedIndex++ }
+            38 { # Keep the column when possible, including across categories.
+                if ($SelectedIndex -ge $ColumnCount) { $SelectedIndex -= $ColumnCount }
+                else {
+                    $PageIndex = ($PageIndex + $PageCount - 1) % $PageCount
+                    $Last = $Pages[$PageIndex].Items.Count - 1
+                    $LastRow = $Last - ($Last % $ColumnCount)
+                    $SelectedIndex = [Math]::Min($Last, $LastRow + $SelectedIndex)
                 }
             }
             40 {
-                if (($SelectedIndex + $ColumnCount) -lt $VisibleItems.Count) {
-                    $SelectedIndex += $ColumnCount
+                $Column = $SelectedIndex % $ColumnCount
+                $NextRow = $SelectedIndex - $Column + $ColumnCount
+                if ($NextRow -ge $VisibleItems.Count) {
+                    $PageIndex = ($PageIndex + 1) % $PageCount
+                    $SelectedIndex = [Math]::Min($Column, $Pages[$PageIndex].Items.Count - 1)
+                }
+                else {
+                    # A short last row is still reachable from the right.
+                    $SelectedIndex = [Math]::Min($NextRow + $Column, $VisibleItems.Count - 1)
                 }
             }
             9 {
@@ -12089,85 +11784,7 @@ function Show-LaunchConfigGrid {
                 $PageIndex = if ($PageIndex -ge ($PageCount - 1)) { 0 } else { $PageIndex + 1 }
                 $SelectedIndex = 0
             }
-            13 {
-                $SelectedItem = $VisibleItems[$SelectedIndex]
-                if ($SelectedItem.Type -eq "actionAutoTuneApply") {
-                    try {
-                        $ApplyResult = Apply-AutoTuneLearnedValuesToConfig -Config $Config
-                        Write-Host ""
-                        Write-Host $ApplyResult.Message -ForegroundColor $(if ($ApplyResult.Applied) { "Green" } else { "Yellow" })
-                        Start-Sleep -Seconds 2
-                    }
-                    catch {
-                        Write-Host ""
-                        Write-Host $_.Exception.Message -ForegroundColor Red
-                        Start-Sleep -Seconds 1
-                    }
-                    continue
-                }
-                if ($SelectedItem.Type -eq "actionSave") {
-                    try {
-                        $ProfileName = Prompt-SavedLaunchProfileName -Config $Config
-                        if (-not [string]::IsNullOrWhiteSpace([string]$ProfileName)) {
-                            $SaveResult = Save-SavedLaunchProfile -Config $Config -ProfileName $ProfileName
-                            Write-Host ""
-                            Write-Host (Format-BilingualText -ChineseText ("已儲存設定檔：{0}" -f $SaveResult.Name) -EnglishText ("Saved profile: {0}" -f $SaveResult.Name)) -ForegroundColor Green
-                            Start-Sleep -Seconds 1
-                        }
-                    }
-                    catch {
-                        Write-Host ""
-                        Write-Host $_.Exception.Message -ForegroundColor Red
-                        Start-Sleep -Seconds 1
-                    }
-                    continue
-                }
-                if ($SelectedItem.Type -eq "actionExportProfile") {
-                    try {
-                        Show-LaunchConfigProfileExport -Config $Config
-                    }
-                    catch {
-                        Write-Host ""
-                        Write-Host $_.Exception.Message -ForegroundColor Red
-                        Start-Sleep -Seconds 1
-                    }
-                    continue
-                }
-                if ($SelectedItem.Type -eq "actionSaveDefault") {
-                    try {
-                        $SaveResult = Save-SavedLaunchDefault -Config $Config
-                        Write-Host ""
-                        Write-Host (Format-BilingualText -ChineseText ("已儲存此模型的微調預設值：{0}" -f $SaveResult.ModelName) -EnglishText ("Saved tuning defaults for this model: {0}" -f $SaveResult.ModelName)) -ForegroundColor Green
-                        Start-Sleep -Seconds 1
-                    }
-                    catch {
-                        Write-Host ""
-                        Write-Host $_.Exception.Message -ForegroundColor Red
-                        Start-Sleep -Seconds 1
-                    }
-                    continue
-                }
-                if ($SelectedItem.Type -eq "actionExportCommand") {
-                    Show-LaunchConfigCommandExport -Config $Config
-                    continue
-                }
-                if ($SelectedItem.Type -eq "actionStart") {
-                    return $Config
-                }
-                if ($SelectedItem.Type -eq "actionBack") {
-                    return $null
-                }
-
-                try {
-                    Edit-LaunchConfigItem -Config $Config -Item $SelectedItem -IndexPath $IndexPath | Out-Null
-                }
-                catch {
-                    Write-Host ""
-                    Write-Host $_.Exception.Message -ForegroundColor Red
-                    Start-Sleep -Seconds 1
-                }
-            }
-            32 {
+            { $_ -in 13, 32 } {
                 $SelectedItem = $VisibleItems[$SelectedIndex]
                 if ($SelectedItem.Type -eq "actionAutoTuneApply") {
                     try {
@@ -12306,8 +11923,8 @@ function Apply-LaunchSelection {
 
 function Wait-MenuContinue {
     Write-Host ""
-    Write-Host (Format-BilingualText -ChineseText "按 Enter 回到啟動器..." -EnglishText "Press Enter to return to the launcher...") -ForegroundColor Yellow
-    Read-Host | Out-Null
+    Write-Host '右鍵/Enter/Space 或 左鍵/Backspace 返回' -ForegroundColor Yellow
+    $null = Read-MenuConfirmationKey
 }
 
 function Show-LiveServerStatusView {
@@ -12316,7 +11933,7 @@ function Show-LiveServerStatusView {
         Show-MenuHeader -Title (Format-BilingualText -ChineseText "服務狀態" -EnglishText "Server Status") -Subtitle (Format-BilingualText -ChineseText ("目前追蹤中的服務狀態快照，更新時間 {0}。" -f $UpdatedAt) -EnglishText ("Current tracked server snapshot. Updated {0}." -f $UpdatedAt))
         Show-ServerStatus
         Write-Host ""
-        Write-Host (Format-BilingualText -ChineseText "按 R 重新整理，按 Enter 或 Esc 返回。" -EnglishText "Press R to refresh. Press Enter or Esc to return.") -ForegroundColor Yellow
+        Write-MenuKeys 'R 重新整理 / Refresh     右鍵/Enter/Space 或 左鍵/Backspace 返回'
 
         $Action = Wait-StatusViewAction
         if ($Action -eq "Exit") {

@@ -781,19 +781,68 @@ def save_card_order(order: list[str]) -> None:
     tmp_path.replace(MONITOR_LAYOUT_FILE)
 
 
+# Colors are paired with text labels so state is readable without color.
+BG, PANEL, LINE = "#0c1119", "#151e2b", "#2b394a"
+TEXT, MUTED, ACCENT = "#f1f5fa", "#a5b6cb", "#60dfed"
+SURFACE, HOVER, TINT = "#233144", "#324760", "#143943"
+STATES = {
+    "ok": ("正常", "OK", "#61e4b4", "#12382f"),
+    "warn": ("警告", "WARN", "#ffce74", "#403321"),
+    "down": ("停止", "DOWN", "#ff9ca8", "#422532"),
+    "pending": ("待確認", "Pending", MUTED, SURFACE),
+}
+FONT = "Microsoft JhengHei UI"
+
+
+def service_icon(parent: tk.Widget, key: str) -> tk.Canvas:
+    """Native line icons, independent of installed symbol fonts."""
+    icon = tk.Canvas(parent, width=34, height=34, highlightthickness=0, bg=PANEL)
+    icon.create_oval(0, 0, 34, 34, fill=TINT, outline="")
+
+    def line(*xy: int) -> None:
+        icon.create_line(*xy, fill=ACCENT, width=2, capstyle="round", joinstyle="round")
+
+    if key == "llama":
+        for y in (9, 18):
+            icon.create_rectangle(8, y, 26, y + 6, outline=ACCENT, width=2)
+            line(12, y + 3, 13, y + 3)
+    elif key == "dashboard":
+        for x, y in ((9, 9), (19, 9), (9, 19), (19, 19)):
+            icon.create_rectangle(x, y, x + 6, y + 6, outline=ACCENT, width=2)
+    elif key == "gateway":
+        line(17, 13, 17, 17, 10, 17, 10, 21)
+        line(17, 17, 24, 17, 24, 21)
+        for x, y in ((17, 10), (10, 24), (24, 24)):
+            icon.create_oval(x - 3, y - 3, x + 3, y + 3, outline=ACCENT, width=2)
+    elif key == "hermes":
+        line(9, 11, 15, 17, 9, 23)
+        line(17, 23, 25, 23)
+    elif key == "tts":
+        for i, h in enumerate((2, 6, 9, 4, 7, 2)):
+            line(7 + i * 4, 17 - h, 7 + i * 4, 17 + h)
+    elif key == "asr":
+        icon.create_oval(14, 7, 20, 19, outline=ACCENT, width=2)
+        line(10, 16, 11, 20, 14, 22, 17, 23, 20, 22, 23, 20, 24, 16)
+        line(17, 23, 17, 27)
+    return icon
+
+
 class MonitorApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.root.title("PYTHON THINKER / PYTHON THINKER")
-        self.root.geometry("1260x980")
-        self.root.minsize(1040, 780)
-        self.root.configure(bg="#0f172a")
+        self.root.title("PYTHON THINKER  ·  服務監看器")
+        self.root.geometry(f"{min(1280, root.winfo_screenwidth() - 60)}x{min(840, root.winfo_screenheight() - 100)}")
+        self.root.minsize(620, 480)
+        self.root.configure(bg=BG)
         self.auto_refresh = tk.BooleanVar(value=True)
         self.stay_on_top = tk.BooleanVar(value=False)
         self.refresh_seconds = tk.StringVar(value="5")
         self.display_mode = tk.StringVar(value="detailed")
         self.language_mode = tk.StringVar(value="zh")
-        self.status_text = tk.StringVar(value=self.t("正在收集服務狀態...", "Collecting service status..."))
+        self.status_text = tk.StringVar()
+        self.action_message = ""
+        self.refresh_error = ""
+        self.translations: list[tuple[tk.Widget, str, str]] = []
         self.card_widgets: dict[str, dict[str, Any]] = {}
         self.card_order = load_card_order()
         self.after_id: str | None = None
@@ -803,9 +852,7 @@ class MonitorApp:
         self.layout_dirty = False
         self.refresh_in_progress = False
         self.pending_refresh = False
-        self.canvas_window_id: int | None = None
-        self.current_columns = 2
-
+        self.current_columns = 1
         self._build_ui()
         self.refresh()
 
@@ -815,138 +862,250 @@ class MonitorApp:
     def tv(self, value: str) -> str:
         return choose_bilingual_value(value, self.language_mode.get())
 
-    def _build_ui(self) -> None:
-        style = ttk.Style()
+    def _label(self, widget: tk.Widget, zh: str, en: str) -> None:
+        self.translations.append((widget, zh, en))
+        widget.configure(text=self.t(zh, en))
+
+    def _change_language(self) -> None:
+        for widget, zh, en in self.translations:
+            widget.configure(text=self.t(zh, en))
+        for i, button in enumerate(self.tools.winfo_children()):
+            self.menu.entryconfigure(i, label=button.cget("text").replace("\n", " / "))
+        self.root.title("PYTHON THINKER  ·  " + self.t("服務監看器", "Service Monitor").replace("\n", " / "))
+        self._layout_toolbar()
+        self._render_snapshot()
+        self._show_timestamp()
+
+    def _styles(self) -> None:
+        style = ttk.Style(self.root)
         style.theme_use("clam")
-        style.configure("Card.TLabelframe", background="#111827", foreground="#e5e7eb")
-        style.configure("Card.TFrame", background="#111827")
-        style.configure("Meta.TLabel", background="#0f172a", foreground="#cbd5e1")
-        style.configure("Body.TLabel", background="#111827", foreground="#e5e7eb")
-        style.configure("Title.TLabel", background="#111827", foreground="#f8fafc")
-        style.configure("Toolbar.TFrame", background="#0f172a")
+        style.configure(".", font=(FONT, 10), background=BG, foreground=TEXT)
+        for name, base, fg, active in (
+            ("TButton", SURFACE, TEXT, HOVER),
+            ("Accent.TButton", ACCENT, BG, "#9deef6"),
+            ("Stop.TButton", SURFACE, "#ffadb7", "#542738"),
+            ("Start.TButton", TINT, ACCENT, "#1d515e"),
+            ("Tool.TButton", PANEL, MUTED, SURFACE),
+        ):
+            style.configure(name, background=base, foreground=fg, anchor="center", padding=(11, 6),
+                            borderwidth=1, relief="flat", width=0, focuscolor=fg)
+            style.map(name, background=[("disabled", PANEL), ("pressed", LINE), ("active", active)],
+                      foreground=[("disabled", "#77899d"), ("pressed", TEXT)],
+                      **{k: [("focus", ACCENT), ("disabled", LINE), ("active", active), ("!active", base)]
+                         for k in ("bordercolor", "lightcolor", "darkcolor")})
+        style.configure("TRadiobutton", padding=(9, 5), anchor="center", relief="flat")
+        style.layout("TRadiobutton", [("Radiobutton.padding", {"children": [
+            ("Radiobutton.focus", {"children": [("Radiobutton.label", {})]})]})])
+        style.map("TRadiobutton", foreground=[("selected", ACCENT), ("active", TEXT), ("!selected", MUTED)],
+                  background=[("selected", TINT), ("active", HOVER), ("!selected", PANEL)])
+        style.configure("TCheckbutton", foreground=MUTED, background=PANEL, padding=3)
+        style.map("TCheckbutton", background=[("active", PANEL)], foreground=[("active", TEXT)],
+                  indicatorbackground=[("selected", ACCENT), ("!selected", LINE)],
+                  indicatorforeground=[("selected", BG)])
+        style.configure("TEntry", fieldbackground=BG, foreground=TEXT, insertcolor=TEXT, padding=4,
+                        lightcolor=LINE, darkcolor=LINE, bordercolor=LINE)
+        style.map("TEntry", bordercolor=[("focus", ACCENT)])
+        style.configure("Vertical.TScrollbar", background=LINE, troughcolor=BG, bordercolor=BG,
+                        arrowcolor=MUTED, lightcolor=LINE, darkcolor=LINE, arrowsize=11)
+        style.map("Vertical.TScrollbar", background=[("active", HOVER)])
 
-        toolbar = ttk.Frame(self.root, style="Toolbar.TFrame", padding=12)
-        toolbar.pack(fill="x")
+    def _build_ui(self) -> None:
+        self._styles()
+        top = tk.Frame(self.root, bg=PANEL, padx=22, pady=14)
+        top.pack(fill="x")
+        top.columnconfigure(0, weight=1)
+        brand = tk.Frame(top, bg=PANEL)
+        brand.grid(row=0, column=0, sticky="w")
+        mark = tk.Canvas(brand, bg=ACCENT, width=38, height=38, highlightthickness=0)
+        mark.pack(side="left", padx=(0, 12))
+        mark.create_line(4, 20, 11, 20, 15, 9, 21, 29, 26, 15, 29, 20, 34, 20,
+                         fill=BG, width=3, joinstyle="round")
+        tk.Label(brand, text="PYTHON THINKER", bg=PANEL, fg=ACCENT,
+                 font=("Segoe UI", 8, "bold")).pack(anchor="w")
+        title = tk.Label(brand, font=(FONT, 15, "bold"), bg=PANEL, fg=TEXT, justify="left")
+        title.pack(anchor="w")
+        self._label(title, "服務監看器", "Service Monitor")
+        self.tools = tk.Frame(top, bg=PANEL)
+        self.more = tk.Menubutton(top, bg=SURFACE, fg=TEXT, activebackground=HOVER, activeforeground=TEXT,
+                                  font=(FONT, 10), padx=10, pady=6, cursor="hand2", takefocus=True)
+        self._label(self.more, "工具 ▾", "Tools ▾")
+        self.menu = tk.Menu(self.more, tearoff=False)
+        self.more.configure(menu=self.menu)
+        for zh, en, command in (
+            ("儀表板", "Dashboard", lambda: webbrowser.open("http://127.0.0.1:9119")),
+            ("Hermes 記錄", "Hermes logs", lambda: self.open_path(HERMES_HOME / "logs")),
+            ("llama 記錄", "llama logs", lambda: self.open_path(EASY_LOGS)),
+        ):
+            self.menu.add_command(label=zh, command=command)
+            button = ttk.Button(self.tools, command=command, cursor="hand2")
+            self._label(button, zh, en)
+            button.pack(side="left", padx=(0, 8))
+        self.refresh_button = ttk.Button(top, command=self.refresh, style="Accent.TButton", cursor="hand2")
+        self._label(self.refresh_button, "立即更新", "Refresh")
+        self.refresh_button.grid(row=0, column=2, sticky="e", padx=(8, 0))
 
-        ttk.Label(
-            toolbar,
-            text=self.t("PYTHON THINKER 服務監看器", "PYTHON THINKER Service Monitor"),
-            style="Meta.TLabel",
-            font=("Segoe UI", 18, "bold"),
-            justify="left",
-        ).pack(side="left")
+        bar = tk.Frame(self.root, bg=BG, padx=22, pady=12)
+        bar.pack(fill="x")
+        bar.columnconfigure(0, weight=1)
+        counts = tk.Frame(bar, bg=BG)
+        counts.grid(row=0, column=0, sticky="w")
+        self.count_labels = {}
+        for state in ("ok", "warn", "down"):
+            zh, en, fg, _ = STATES[state]
+            dot = tk.Canvas(counts, bg=BG, width=12, height=12, highlightthickness=0)
+            dot.create_oval(2, 2, 10, 10, fill=fg, outline="")
+            dot.pack(side="left")
+            label = tk.Label(counts, bg=BG, fg=MUTED)
+            self._label(label, zh, en)
+            label.pack(side="left", padx=4)
+            number = tk.Label(counts, text="–", font=("Segoe UI", 13, "bold"), bg=BG, fg=TEXT)
+            number.pack(side="left", padx=(0, 11))
+            self.count_labels[state] = number
 
-        ttk.Button(toolbar, text=self.t("立即更新", "Refresh"), command=self.refresh).pack(side="right", padx=(8, 0))
-        ttk.Button(toolbar, text=self.t("llama 記錄", "llama Logs"), command=lambda: self.open_path(EASY_LOGS)).pack(side="right", padx=(8, 0))
-        ttk.Button(toolbar, text=self.t("Hermes 記錄", "Hermes Logs"), command=lambda: self.open_path(HERMES_HOME / "logs")).pack(side="right", padx=(8, 0))
-        ttk.Button(toolbar, text=self.t("儀表板", "Dashboard"), command=lambda: webbrowser.open("http://127.0.0.1:9119")).pack(side="right")
+        self.options = tk.Frame(bar, bg=BG)
+        for value, zh, en in (("compact", "精簡", "Compact"), ("detailed", "詳細", "Detailed")):
+            button = ttk.Radiobutton(self.options, value=value, variable=self.display_mode,
+                                     command=self._render_snapshot, cursor="hand2")
+            self._label(button, zh, en)
+            button.pack(side="left")
+        for value, name in (("zh", "中文"), ("en", "EN"), ("both", "雙語")):
+            ttk.Radiobutton(self.options, value=value, variable=self.language_mode, text=name,
+                            cursor="hand2", command=self._change_language).pack(side="left", padx=(14 if value == "zh" else 0, 0))
 
-        controls = ttk.Frame(self.root, style="Toolbar.TFrame", padding=(12, 0, 12, 8))
-        controls.pack(fill="x")
-        ttk.Checkbutton(controls, text=self.t("自動更新", "Auto refresh"), variable=self.auto_refresh, command=self._schedule_refresh).pack(side="left")
-        ttk.Label(controls, text=self.t("更新秒數", "Interval"), style="Meta.TLabel").pack(side="left", padx=(16, 6))
-        ttk.Entry(controls, textvariable=self.refresh_seconds, width=6).pack(side="left")
-        ttk.Checkbutton(controls, text=self.t("視窗置頂", "Topmost"), variable=self.stay_on_top, command=self._apply_topmost).pack(side="left", padx=(16, 0))
-        ttk.Label(controls, text=self.t("顯示", "View"), style="Meta.TLabel").pack(side="left", padx=(16, 6))
-        ttk.Radiobutton(controls, text=self.t("精簡", "Compact"), value="compact", variable=self.display_mode, command=self._render_snapshot).pack(side="left")
-        ttk.Radiobutton(controls, text=self.t("詳細", "Detailed"), value="detailed", variable=self.display_mode, command=self._render_snapshot).pack(side="left", padx=(6, 0))
-        ttk.Label(controls, text=self.t("語言", "Language"), style="Meta.TLabel").pack(side="left", padx=(16, 6))
-        ttk.Radiobutton(controls, text="中", value="zh", variable=self.language_mode, command=self._render_snapshot).pack(side="left")
-        ttk.Radiobutton(controls, text="EN", value="en", variable=self.language_mode, command=self._render_snapshot).pack(side="left", padx=(6, 0))
-        ttk.Radiobutton(controls, text=self.t("雙語", "Both"), value="both", variable=self.language_mode, command=self._render_snapshot).pack(side="left", padx=(6, 0))
-        ttk.Label(controls, textvariable=self.status_text, style="Meta.TLabel", justify="right").pack(side="right")
-
-        canvas_holder = ttk.Frame(self.root, style="Toolbar.TFrame")
-        canvas_holder.pack(fill="both", expand=True, padx=12, pady=(0, 12))
-
-        self.canvas = tk.Canvas(canvas_holder, bg="#0f172a", highlightthickness=0)
-        scrollbar = ttk.Scrollbar(canvas_holder, orient="vertical", command=self.canvas.yview)
-        self.cards_frame = ttk.Frame(self.canvas, style="Toolbar.TFrame")
-        self.cards_frame.bind("<Configure>", lambda event: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        bottom = tk.Frame(self.root, bg=PANEL, padx=18, pady=9)
+        bottom.pack(side="bottom", fill="x")
+        bottom.columnconfigure(0, weight=1)
+        self.settings = tk.Frame(bottom, bg=PANEL)
+        self.settings.grid(row=0, column=1, sticky="e")
+        auto = ttk.Checkbutton(self.settings, variable=self.auto_refresh, command=self._schedule_refresh)
+        self._label(auto, "自動更新", "Auto refresh")
+        auto.pack(side="left")
+        interval = ttk.Entry(self.settings, textvariable=self.refresh_seconds, width=5, justify="center")
+        interval.pack(side="left", padx=(8, 4))
+        self.interval = interval
+        interval.bind("<Return>", lambda _: self._schedule_refresh(commit=True))
+        interval.bind("<FocusOut>", lambda _: self._schedule_refresh())
+        seconds = tk.Label(self.settings, bg=PANEL, fg=MUTED)
+        self._label(seconds, "秒", "sec")
+        seconds.pack(side="left", padx=(0, 18))
+        pin = ttk.Checkbutton(self.settings, variable=self.stay_on_top, command=self._apply_topmost)
+        self._label(pin, "視窗置頂", "Always on top")
+        pin.pack(side="left")
+        self.status = tk.Label(bottom, textvariable=self.status_text, bg=PANEL, fg=MUTED, justify="left")
+        self.status.grid(row=0, column=0, sticky="w")
+        holder = tk.Frame(self.root, bg=BG)
+        holder.pack(fill="both", expand=True, padx=(15, 2), pady=(0, 12))
+        self.canvas = tk.Canvas(holder, bg=BG, highlightthickness=0, yscrollincrement=24)
+        scrollbar = ttk.Scrollbar(holder, orient="vertical", command=self.canvas.yview)
+        self.cards_frame = tk.Frame(self.canvas, bg=BG)
+        self.cards_frame.bind("<Configure>", lambda _: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
         self.canvas_window_id = self.canvas.create_window((0, 0), window=self.cards_frame, anchor="nw")
         self.canvas.configure(yscrollcommand=scrollbar.set)
-
-        self.canvas.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
-        self.canvas.bind_all("<MouseWheel>", self._on_mousewheel)
+        self.canvas.pack(side="left", fill="both", expand=True)
         self.canvas.bind("<Configure>", self._on_canvas_configure)
-
-        for key in DEFAULT_CARD_ORDER:
+        self.root.bind("<MouseWheel>", self._on_mousewheel)
+        self.root.bind("<F5>", lambda _: self.refresh())
+        self.root.bind("<ButtonRelease-1>", self._on_card_drag_end, add="+")
+        self._layout_toolbar()
+        self.root.bind("<Configure>", self._on_resize)
+        for key in self.card_order:
             self._create_card(key)
         self._reflow_cards()
+        self._render_snapshot()
 
-        for col in range(2):
-            self.cards_frame.grid_columnconfigure(col, weight=1)
+    def _on_resize(self, event: tk.Event) -> None:
+        if event.widget == self.root and event.width != self.layout_width:
+            self._layout_toolbar()
 
-        self.root.bind_all("<ButtonRelease-1>", self._on_card_drag_end, add="+")
+    def _layout_toolbar(self) -> None:
+        width = self.layout_width = self.root.winfo_width()
+        if width < 800:
+            self.tools.grid_remove()
+            self.more.grid(row=0, column=1, sticky="e")
+        else:
+            self.more.grid_remove()
+            self.tools.grid(row=0, column=1, sticky="e")
+        stacked = width < 650 and self.language_mode.get() != "zh"
+        self.options.grid(row=int(stacked), column=0 if stacked else 1, sticky="w", pady=(6 if stacked else 0, 0))
+        self.status.configure(wraplength=max(200, width - 390))
 
     def _create_card(self, key: str) -> None:
-        frame = ttk.LabelFrame(self.cards_frame, text="", style="Card.TLabelframe", padding=14)
-        frame.grid_columnconfigure(0, weight=1)
-
-        header = ttk.Frame(frame, style="Card.TFrame")
+        frame = tk.Frame(self.cards_frame, bg=PANEL, padx=15, pady=14,
+                         highlightthickness=1, highlightbackground=LINE)
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(2, weight=1)
+        header = tk.Frame(frame, bg=PANEL)
         header.grid(row=0, column=0, sticky="ew")
-        header.grid_columnconfigure(0, weight=1)
+        header.columnconfigure(1, weight=1)
+        service_icon(header, key).grid(row=0, column=0, padx=(0, 9))
+        title = tk.Label(header, text=key.upper(), font=(FONT, 12, "bold"), bg=PANEL, fg=TEXT, justify="left")
+        title.grid(row=0, column=1, sticky="w")
+        badge = tk.Label(header, font=(FONT, 9, "bold"), padx=8, pady=3)
+        badge.grid(row=0, column=2)
+        drag = tk.Canvas(header, width=18, height=24, highlightthickness=0, bg=PANEL, cursor="fleur")
+        drag.grid(row=0, column=3, padx=(8, 0))
+        for x in (6, 12):
+            for y in (6, 12, 18):
+                drag.create_oval(x - 1, y - 1, x + 1, y + 1, fill=MUTED, outline=MUTED)
+        drag.bind("<ButtonPress-1>", lambda _: self._on_card_drag_start(key))
+        drag.bind("<B1-Motion>", self._drag_motion)
+        summary = tk.Label(frame, bg=PANEL, fg=TEXT, font=(FONT, 10), justify="left", wraplength=320)
+        summary.grid(row=1, column=0, sticky="w", pady=(11, 9))
+        body = tk.Frame(frame, bg=PANEL)
+        body.grid(row=2, column=0, sticky="nsew")
+        details = tk.Text(body, width=1, height=6, wrap="word", bg=PANEL, fg=TEXT, relief="flat",
+                          borderwidth=0, highlightthickness=0, font=(FONT, 10), spacing3=2,
+                          state="disabled", selectbackground=HOVER, insertbackground=TEXT)
+        details.tag_configure("key", foreground=MUTED)
+        details.tag_configure("note", foreground=MUTED)
+        details.pack(side="left", fill="both", expand=True)
+        scroll = ttk.Scrollbar(body, orient="vertical", command=details.yview)
 
-        title_label = ttk.Label(header, text=self.t("載入中", "Loading"), style="Title.TLabel", font=("Segoe UI", 12, "bold"), justify="left")
-        title_label.grid(row=0, column=0, sticky="w")
+        def update_scroll(first: str, last: str) -> None:
+            scroll.set(first, last)
+            if float(first) > 0 or float(last) < 1:
+                scroll.pack(side="right", fill="y")
+            else:
+                scroll.pack_forget()
 
-        button_frame = ttk.Frame(header, style="Card.TFrame")
-        button_frame.grid(row=0, column=1, sticky="e")
-        drag_label = ttk.Label(button_frame, text=self.t("拖拉", "Drag"), style="Body.TLabel", justify="center", cursor="fleur")
-        drag_label.pack(side="left", padx=(0, 8))
-        copy_button = ttk.Button(button_frame, text=self.t("複製命令", "Copy Cmd"), command=lambda service_key=key: self.copy_command(service_key))
-        start_button = ttk.Button(button_frame, text=self.t("啟動", "Start"), command=lambda service_key=key: self.trigger_action(service_key, "start"))
-        stop_button = ttk.Button(button_frame, text=self.t("停止", "Stop"), command=lambda service_key=key: self.trigger_action(service_key, "stop"))
-        start_button.pack(side="left", padx=(0, 6))
-        stop_button.pack(side="left")
-        copy_button.pack(side="left", padx=(6, 0))
+        details.configure(yscrollcommand=update_scroll)
+        details.bind("<MouseWheel>", self._on_mousewheel)
+        meta = tk.Label(frame, bg=PANEL, fg=MUTED, font=(FONT, 9))
+        meta.grid(row=3, column=0, sticky="w", pady=(6, 0))
+        tk.Frame(frame, bg=LINE, height=1).grid(row=4, column=0, sticky="ew", pady=(12, 10))
+        actions = tk.Frame(frame, bg=PANEL)
+        actions.grid(row=5, column=0, sticky="ew")
+        widgets = self.card_widgets[key] = dict(frame=frame, title=title, badge=badge, summary=summary,
+                                              body=body, details=details, meta=meta, command="", drag=drag)
+        for action, zh, en, style in (
+            ("start", "啟動", "Start", "Start.TButton"),
+            ("stop", "停止", "Stop", "Stop.TButton"),
+            ("copy", "複製命令", "Copy command", "Tool.TButton"),
+        ):
+            button = ttk.Button(actions, style=style, state="disabled", cursor="hand2",
+                                command=lambda a=action: self.copy_command(key) if a == "copy" else self.trigger_action(key, a))
+            self._label(button, zh, en)
+            button.pack(side="right" if action == "copy" else "left", padx=(0, 6 if action == "start" else 0))
+            button.bind("<FocusIn>", lambda _: self._reveal_frame(frame))
+            widgets[action] = button
 
-        badge = tk.Label(frame, text=self.t("待定", "PENDING"), bg="#475569", fg="white", font=("Segoe UI", 10, "bold"), padx=10, pady=4, justify="center")
-        badge.grid(row=1, column=0, sticky="w", pady=(10, 0))
-
-        summary = ttk.Label(frame, text=self.t("等待第一次更新...", "Waiting for first refresh..."), style="Body.TLabel", font=("Segoe UI", 11, "bold"), wraplength=540, justify="left")
-        summary.grid(row=2, column=0, sticky="w", pady=(10, 6))
-
-        details = tk.Text(frame, height=10, wrap="word", bg="#111827", fg="#dbeafe", insertbackground="#dbeafe", relief="flat", font=("Consolas", 10))
-        details.grid(row=3, column=0, sticky="nsew")
-        details.configure(state="disabled")
-
-        meta = ttk.Label(frame, text=self.t("更新時間: -", "Updated: -"), style="Body.TLabel", justify="left")
-        meta.grid(row=4, column=0, sticky="w", pady=(8, 0))
-
-        drag_label.bind("<ButtonPress-1>", lambda event, service_key=key: self._on_card_drag_start(service_key))
-        for widget in (frame, header, title_label, badge, summary, details, meta, drag_label):
-            widget.bind("<Enter>", lambda event, service_key=key: self._on_card_drag_enter(service_key, event), add="+")
-
-        self.card_widgets[key] = {
-            "frame": frame,
-            "title": title_label,
-            "badge": badge,
-            "summary": summary,
-            "details": details,
-            "meta": meta,
-            "start": start_button,
-            "stop": stop_button,
-            "copy": copy_button,
-            "drag": drag_label,
-            "command": "",
-        }
+    def _reveal_frame(self, frame: tk.Frame) -> None:
+        height = self.cards_frame.winfo_height()
+        top = frame.winfo_y()
+        bottom = top + frame.winfo_height()
+        if top < self.canvas.canvasy(0):
+            self.canvas.yview_moveto(top / height)
+        elif bottom > self.canvas.canvasy(self.canvas.winfo_height()):
+            self.canvas.yview_moveto((bottom - self.canvas.winfo_height()) / height)
 
     def _reflow_cards(self) -> None:
-        for widgets in self.card_widgets.values():
-            widgets["frame"].grid_forget()
-
-        for col in range(2):
-            self.cards_frame.grid_columnconfigure(col, weight=1 if col < self.current_columns else 0)
-
+        for col in range(3):
+            active = col < self.current_columns
+            self.cards_frame.columnconfigure(col, weight=int(active), uniform="cards" if active else "")
         for index, key in enumerate(self.card_order):
-            widgets = self.card_widgets.get(key)
-            if not widgets:
-                continue
-            row = index // self.current_columns
-            column = index % self.current_columns
-            widgets["frame"].grid(row=row, column=column, sticky="nsew", padx=8, pady=8)
+            row, column = divmod(index, self.current_columns)
+            self.card_widgets[key]["frame"].grid(row=row, column=column, sticky="nsew", padx=7, pady=7)
 
     def _move_card(self, dragged_key: str, target_key: str, insert_after: bool) -> None:
         if dragged_key == target_key:
@@ -968,64 +1127,58 @@ class MonitorApp:
 
     def _on_card_drag_start(self, service_key: str) -> None:
         self.dragging_key = service_key
-        self.status_text.set(
-            self.t(
-                f"正在拖拉 {service_key.upper()}，移到其他卡片上方或下方即可重排。",
-                f"Dragging {service_key.upper()}. Move over another card to reorder it.",
-            )
-        )
+        self.card_widgets[service_key]["frame"].configure(highlightbackground=ACCENT)
+        self.status_text.set(self.t("拖曳至另一張卡片即可排序。", "Drag onto another card to reorder."))
 
-    def _on_card_drag_enter(self, service_key: str, event: tk.Event) -> None:
-        if not self.dragging_key or self.dragging_key == service_key:
+    def _drag_motion(self, event: tk.Event) -> None:
+        if not self.dragging_key:
             return
-
-        frame = self.card_widgets[service_key]["frame"]
-        midpoint = frame.winfo_rooty() + (frame.winfo_height() / 2)
-        insert_after = event.y_root >= midpoint
-        self._move_card(self.dragging_key, service_key, insert_after)
+        for key, widgets in self.card_widgets.items():
+            frame = widgets["frame"]
+            x, y = event.x_root - frame.winfo_rootx(), event.y_root - frame.winfo_rooty()
+            if 0 <= x < frame.winfo_width() and 0 <= y < frame.winfo_height():
+                self._move_card(self.dragging_key, key, self.card_order.index(key) > self.card_order.index(self.dragging_key))
+                break
 
     def _on_card_drag_end(self, _event: tk.Event | None = None) -> None:
         if not self.dragging_key:
             return
-        released_key = self.dragging_key
+        self.card_widgets[self.dragging_key]["frame"].configure(highlightbackground=LINE)
         self.dragging_key = None
         if self.layout_dirty:
+            self.layout_dirty = False
             try:
                 save_card_order(self.card_order)
             except OSError as exc:
-                self.status_text.set(self.t(f"卡片順序儲存失敗：{exc}", f"Failed to save card order: {exc}"))
+                self.status_text.set(self.t(f"順序儲存失敗：{exc}", f"Failed to save layout: {exc}"))
                 return
-            finally:
-                self.layout_dirty = False
-        counts = self.snapshot["counts"] if self.snapshot else {"ok": 0, "warn": 0, "down": 0}
-        self.status_text.set(
-            self.t(
-                f"已更新 {released_key.upper()} 的卡片順序 | OK {counts['ok']} WARN {counts['warn']} DOWN {counts['down']}",
-                f"Updated card order for {released_key.upper()} | OK {counts['ok']} WARN {counts['warn']} DOWN {counts['down']}",
-            )
-        )
+        self._show_timestamp()
 
     def _apply_topmost(self) -> None:
         self.root.attributes("-topmost", self.stay_on_top.get())
 
-    def _on_mousewheel(self, event: tk.Event) -> None:
-        self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+    def _on_mousewheel(self, event: tk.Event) -> str:
+        if isinstance(event.widget, tk.Text):
+            first, last = event.widget.yview()
+            if (event.delta > 0 and first > 0) or (event.delta < 0 and last < 1):
+                event.widget.yview_scroll(-1 if event.delta > 0 else 1, "units")
+                return "break"
+        if self.cards_frame.winfo_height() > self.canvas.winfo_height():
+            self.canvas.yview_scroll(-3 if event.delta > 0 else 3, "units")
+        return "break"
 
     def _on_canvas_configure(self, event: tk.Event) -> None:
-        if self.canvas_window_id is not None:
-            self.canvas.itemconfigure(self.canvas_window_id, width=event.width)
-
-        next_columns = 1 if event.width < 980 else 2
-        usable_width = max(360, event.width - 48)
-        wraplength = int((usable_width / next_columns) - 90)
+        self.canvas.itemconfigure(self.canvas_window_id, width=event.width)
+        columns = max(1, min(3, event.width // 394))
         for widgets in self.card_widgets.values():
-            widgets["summary"].configure(wraplength=max(280, wraplength))
-
-        if next_columns != self.current_columns:
-            self.current_columns = next_columns
+            space = max(200, event.width // columns - 54)
+            widgets["summary"].configure(wraplength=space)
+            widgets["title"].configure(wraplength=space - 155)
+        if columns != self.current_columns:
+            self.current_columns = columns
             self._reflow_cards()
 
-    def _schedule_refresh(self) -> None:
+    def _schedule_refresh(self, commit: bool = False) -> None:
         if self.after_id:
             self.root.after_cancel(self.after_id)
             self.after_id = None
@@ -1033,8 +1186,11 @@ class MonitorApp:
             return
         try:
             interval_ms = max(1000, int(float(self.refresh_seconds.get()) * 1000))
-        except ValueError:
+        except (ValueError, OverflowError):
             interval_ms = DEFAULT_REFRESH_MS
+        interval_ms = min(interval_ms, 2147483647)
+        if commit or self.root.focus_get() != self.interval:
+            self.refresh_seconds.set(f"{interval_ms / 1000:g}")
         self.after_id = self.root.after(interval_ms, self.refresh)
 
     def open_path(self, path: Path) -> None:
@@ -1046,7 +1202,7 @@ class MonitorApp:
     def refresh(self) -> None:
         if self.refresh_in_progress:
             self.pending_refresh = True
-            self.status_text.set(self.t("上一輪更新仍在進行中...", "Previous refresh is still running..."))
+            self._show_timestamp()
             return
 
         if self.after_id:
@@ -1054,7 +1210,9 @@ class MonitorApp:
             self.after_id = None
 
         self.refresh_in_progress = True
-        self.status_text.set(self.t("正在收集服務狀態...", "Collecting service status..."))
+        self.refresh_button.configure(state="disabled")
+        self.refresh_error = ""
+        self._show_timestamp()
 
         def worker() -> None:
             try:
@@ -1069,79 +1227,81 @@ class MonitorApp:
 
     def _finish_refresh(self, snapshot: dict[str, Any] | None, error: Exception | None) -> None:
         self.refresh_in_progress = False
+        self.refresh_button.configure(state="normal")
         if error:
-            self.status_text.set(self.t(f"更新失敗：{error}", f"Refresh failed: {error}"))
+            self.refresh_error = str(error) or type(error).__name
         elif snapshot:
+            self.refresh_error = ""
             self.snapshot = snapshot
-            counts = self.snapshot["counts"]
-            self.status_text.set(
-                self.t(
-                    f"已更新 {self.snapshot['collected_at']} | OK {counts['ok']} WARN {counts['warn']} DOWN {counts['down']}",
-                    f"Refreshed {self.snapshot['collected_at']} | OK {counts['ok']} WARN {counts['warn']} DOWN {counts['down']}",
-                )
-            )
             self._render_snapshot()
-
         if self.pending_refresh:
             self.pending_refresh = False
             self.refresh()
             return
-
+        self._show_timestamp()
+        self.action_message = ""
         self._schedule_refresh()
 
+    def _show_timestamp(self) -> None:
+        self.status.configure(fg=STATES["down"][2] if self.refresh_error else MUTED)
+        if self.refresh_error:
+            self.status_text.set(self.t("更新失敗，按 F5 重試", "Refresh failed, F5 to retry") + "  " + self.refresh_error[:100])
+        elif self.action_message:
+            self.status_text.set(self.tv(self.action_message))
+        elif self.refresh_in_progress:
+            self.status_text.set(self.t("正在更新…", "Refreshing…"))
+        elif self.snapshot:
+            stamp = self.snapshot["collected_at"]
+            self.status_text.set(self.t(f"上次更新  {stamp}", f"Last refresh  {stamp}"))
+
     def _render_snapshot(self) -> None:
-        if not self.snapshot:
-            return
-        for service in self.snapshot["services"]:
-            self._render_service(service)
+        services = {s["key"]: s for s in self.snapshot["services"]} if self.snapshot else {}
+        for state, label in self.count_labels.items():
+            label.configure(text=self.snapshot["counts"].get(state, 0) if self.snapshot else "–")
+        for key, widgets in self.card_widgets.items():
+            service = services.get(key, {})
+            zh, en, fg, bg = STATES.get(service.get("state"), STATES["pending"])
+            widgets["badge"].configure(text=self.t(zh, en), fg=fg, bg=bg)
+            if service:
+                widgets["title"].configure(text=self.t(service["title_zh"], service["title_en"]))
+                widgets["summary"].configure(text=self.t(service["summary_zh"], service["summary_en"]))
+                stamp = service["updated_at"].split(" ")[-1]
+                widgets["meta"].configure(text=self.t(f"更新  {stamp}", f"Updated  {stamp}"))
+            else:
+                widgets["summary"].configure(text=self.t("等待服務狀態…", "Waiting for service data…"))
 
-    def _render_service(self, service: dict[str, Any]) -> None:
-        widgets = self.card_widgets[service["key"]]
-        badge = widgets["badge"]
-        title = widgets["title"]
-        summary = widgets["summary"]
-        details = widgets["details"]
-        meta = widgets["meta"]
-        start_button = widgets["start"]
-        stop_button = widgets["stop"]
-
-        colors = {
-            "ok": ("#16a34a", self.t("正常", "OK")),
-            "warn": ("#d97706", self.t("警告", "WARN")),
-            "down": ("#dc2626", self.t("停止", "DOWN")),
-        }
-        color, label = colors.get(service["state"], ("#475569", self.t(service["state"], service["state"].upper())))
-        badge.configure(text=label, bg=color)
-        title.configure(text=self.t(service["title_zh"], service["title_en"]))
-
-        is_compact = self.display_mode.get() == "compact"
-        if is_compact:
-            summary.grid_remove()
-            details.grid_remove()
-            meta.grid_remove()
-        else:
-            summary.grid()
-            details.grid()
-            meta.grid()
-            summary.configure(text=self.t(service["summary_zh"], service["summary_en"]))
-            detail_items = service.get("details") or service.get("compact_details") or []
-            command_items = [item for item in detail_items if is_command_detail(item)]
-            regular_items = [item for item in detail_items if not is_command_detail(item)]
-            widgets["command"] = self._extract_command(command_items[0]) if command_items else ""
-            body = "\n".join(f"- {self.tv(item).replace(chr(10), chr(10) + '  ')}" for item in regular_items)
-            if widgets["command"]:
-                body = "\n".join(part for part in (body, f"- {self.t('命令列已收合，可用右上角按鈕複製。', 'Command is collapsed; use the top-right button to copy it.')}") if part)
-            details.configure(state="normal")
-            details.delete("1.0", "end")
-            details.insert("1.0", body)
-            details.configure(state="disabled")
-            meta.configure(text=self.t(f"更新時間: {service['updated_at']}", f"Updated: {service['updated_at']}"))
+            items = service.get("details") or service.get("compact_details") or []
+            command = next((item for item in items if is_command_detail(item)), "")
+            widgets["command"] = self._extract_command(command) if command else ""
             widgets["copy"].configure(state="normal" if widgets["command"] else "disabled")
+            for action in ("start", "stop"):
+                widgets[action].configure(state="normal" if service and key not in self.busy_services else "disabled")
 
-        widgets["frame"].configure(padding=10 if is_compact else 14)
-        busy = service["key"] in self.busy_services
-        start_button.configure(state="disabled" if busy else "normal")
-        stop_button.configure(state="disabled" if busy else "normal")
+            compact = self.display_mode.get() == "compact"
+            for part in ("summary", "body", "meta"):
+                if compact:
+                    widgets[part].grid_remove()
+                else:
+                    widgets[part].grid()
+            if not compact:
+                lines = [line for item in items if not is_command_detail(item) for line in self.tv(item).splitlines()]
+                if lines != widgets.get("lines"):
+                    widgets["lines"] = lines
+                    self._fill_details(widgets["details"], lines)
+
+    def _fill_details(self, details: tk.Text, lines: list[str]) -> None:
+        details.configure(state="normal", tabs=(132,), tabstyle="wordprocessor")
+        details.delete("1.0", "end")
+        for i, line in enumerate(lines):
+            if i:
+                details.insert("end", "\n")
+            name, sep, value = line.partition(": ")
+            if sep:
+                details.insert("end", name + ("\t" if len(name) < 18 else "   "), "key")
+                details.insert("end", value)
+            else:
+                details.insert("end", line, "note")
+        details.configure(state="disabled")
 
     def trigger_action(self, service_key: str, action: str) -> None:
         handler = ACTION_MAP.get(service_key, {}).get(action)
@@ -1154,18 +1314,14 @@ class MonitorApp:
         self.busy_services.add(service_key)
         self._render_snapshot()
         service_label = service_key.upper()
-        self.status_text.set(
-            self.t(
-                f"正在執行 {service_label} 的 {action} 操作...",
-                f"Running {action} for {service_label}...",
-            )
-        )
+        verb = "啟動" if action == "start" else "停止"
+        self.status_text.set(self.t(f"正在{verb} {service_label}…", f"Running {action} for {service_label}…"))
 
         def worker() -> None:
             try:
                 message = handler()
             except Exception as exc:
-                message = self.t(
+                message = bi(
                     f"{service_label} 操作失敗：{exc}",
                     f"{service_label} action failed: {exc}",
                 )
@@ -1175,7 +1331,8 @@ class MonitorApp:
 
     def _finish_action(self, service_key: str, message: str) -> None:
         self.busy_services.discard(service_key)
-        self.status_text.set(message)
+        self._render_snapshot()
+        self.action_message = message
         self.refresh()
 
     def _extract_command(self, item: str) -> str:
