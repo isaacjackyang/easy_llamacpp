@@ -59,6 +59,15 @@ try:
     TRADITIONAL_CONVERTER = OpenCC("s2twp") if OpenCC is not None else None
 except Exception:
     TRADITIONAL_CONVERTER = None
+
+# BabelDOC ships a Taiwan-aware normaliser (Simplified -> Traditional with the
+# characters Taiwan usage must not lose: 公厘/工作台/干擾/分布...). Prefer it over
+# raw OpenCC whenever BabelDOC is importable in this interpreter -- this script is
+# always launched with BabelDOC's own venv python by PS1/Translate_PDF.ps1.
+try:
+    from babeldoc.lang_zh_tw import to_zh_tw as BABELDOC_TRADITIONAL_NORMALIZER
+except Exception:  # pragma: no cover - BabelDOC absent outside its venv
+    BABELDOC_TRADITIONAL_NORMALIZER = None
 FALLBACK_TRADITIONAL_MAP = str.maketrans(
     {
         "国": "國",
@@ -148,7 +157,15 @@ FALLBACK_TRADITIONAL_MAP = str.maketrans(
 def to_traditional_taiwan(text: str) -> str:
     if not text:
         return text
-    if TRADITIONAL_CONVERTER is not None:
+    # Preferred path: BabelDOC's own Taiwan normaliser (babeldoc.lang_zh_tw), so the
+    # redrawn image text and the body text follow identical rules. It exists because
+    # plain OpenCC s2twp rewrites correct Taiwan usage -- 公厘 -> 公釐 -- and the "p"
+    # variant also converts punctuation, which can break BabelDOC placeholders.
+    # This tool has been running with the 20-character fallback map for a long time
+    # because opencc was never installed in the BabelDOC venv; it is now.
+    if BABELDOC_TRADITIONAL_NORMALIZER is not None:
+        text = BABELDOC_TRADITIONAL_NORMALIZER(text)
+    elif TRADITIONAL_CONVERTER is not None:
         text = TRADITIONAL_CONVERTER.convert(text)
     else:
         text = text.translate(FALLBACK_TRADITIONAL_MAP)
