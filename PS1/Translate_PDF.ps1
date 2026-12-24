@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$PdfPath = "",
     [ValidateSet("en", "zh-TW", "zh-CN")]
