@@ -43,6 +43,11 @@ param(
     [switch]$KeepWatermark,
     [switch]$NonInteractive,
     [switch]$DryRun,
+    # 審查 #59：上游 translate_stable.py 會轉傳 -AuditMode，本層缺參數時 PowerShell
+    # 綁定階段直接拒絕（實測 NamedParameterNotFound、rc=1，沒進翻譯）。現明確接收並
+    # 經 $arguments 轉交支援該選項的 wrapper（skills\babeldoc-pdf-translate\translate-pdf.ps1）。
+    [ValidateSet("off", "warn", "fail")]
+    [string]$AuditMode = "fail",
     # 明知故犯地接受 golden lock（locks\babeldoc.env.lock.txt）之外的套件版本；
     # 缺了它，六个必要套件任何版本漂移都会 fail-fast，防的是升级无声改变翻译输出。
     [switch]$AllowVersionDrift
@@ -51,7 +56,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 function Write-Title {
-    Clear-Host
+    if (-not $NonInteractive -and -not [Console]::IsOutputRedirected) { Clear-Host }
     Write-Host "============================================================" -ForegroundColor DarkCyan
     Write-Host "  Local PDF Translator - llama.cpp + BabelDOC" -ForegroundColor Cyan
     Write-Host "  本機 PDF 翻譯器（資料不送往外部 API）" -ForegroundColor Cyan
@@ -847,6 +852,7 @@ $arguments = @{
     Qps = 1
     MaxAttempts = 3
     TimeoutMinutes = 240
+    AuditMode = $AuditMode
 }
 if ($Pages) { $arguments.Pages = $Pages }
 if ($GlossaryFiles) { $arguments.GlossaryFiles = $GlossaryFiles }
